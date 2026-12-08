@@ -1580,6 +1580,9 @@ static int copydiff(CpuState* s, unsigned rects, uint32_t seed)
             bp_w(s, 0x4A, ((h - 1) << 10) | (w - 1));
             bp_w(s, 0x4B, dest >> 5);
             bp_w(s, 0x4D, stride);
+            /* Odd rectangles from an RGBA6_Z24 EFB, which keeps its
+             * alpha; even ones from RGB8_Z24, whose alpha reads 255 (PE_CONTROL bits 0-2). */
+            bp_w(s, 0x43, 0x40u | (r & 1u));
             bp_w(s, 0x52, v);
             gxr_flush();
             h_ram = fnv(FNV0, s->mem + lo, hi - lo);

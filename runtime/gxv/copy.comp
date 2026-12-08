@@ -44,7 +44,8 @@ layout(push_constant) uniform Copy {
     uint mode;
     uint texfmt;      // 0-6, copy_texfmt's
     uint flags;       // 1 intensity, 2 half scale, 4 filtered, 8 the image into the pool too,
-                      // 16 a screen copy at the EFB's scale
+                      // 16 a screen copy at the EFB's scale, 32 no alpha plane (the
+                      // pixel format is not RGBA6_Z24, so alpha reads 255)
     uint chans;       // chan_a | chan_b << 2
     uint taps;        // up | mid << 8 | dn << 16: the filter collapsed onto three rows
     uint row_bytes;   // from one row of tiles to the next
@@ -134,6 +135,7 @@ ivec4 source(int x, int y)
             px = efb_px(sx, sy);
             if ((pc.flags & 4u) != 0u) px.rgb = filtered(sx, sy);
         }
+        if ((pc.flags & 32u) != 0u) px.a = 255;
     }
     return px;
 }

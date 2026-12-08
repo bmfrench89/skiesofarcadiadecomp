@@ -2258,6 +2258,7 @@ static void copy_rect(const DrawCmd* D, CopyPush* p)
     p->h = (int32_t)((D->cp_wh >> 10) & 0x3FF) + 1;
     p->taps = D->cp_f_up | (uint32_t)D->cp_f_mid << 8 | (uint32_t)D->cp_f_dn << 16;
     if (!(D->cp_f_up == 0 && D->cp_f_dn == 0 && D->cp_f_mid == 64)) p->flags |= 4u;
+    if ((D->cp_pe & 7u) != 1u) p->flags |= 32u; /* no alpha plane: alpha read as 255 (copy.comp) */
     p->scale = (uint32_t)g_scale;
 }
 

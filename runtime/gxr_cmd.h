@@ -67,6 +67,9 @@ typedef struct {
     const Vertex* v;
     /* copy: the registers as they were, and the command word */
     uint32_t cp_v, cp_tl, cp_wh, cp_dest, cp_stride, cp_ar, cp_gb, cp_z;
+    /* PE_CONTROL (BP 0x43) as the copy was made: only its pixel format
+     * RGBA6_Z24 (1) has an alpha plane. */
+    uint32_t cp_pe;
     /* The copy filter, already collapsed onto the three rows it reads, so a
      * worker never touches BP 0x53/0x54 itself: the producer keeps writing
      * those while workers run, and a worker reading them would apply whichever
