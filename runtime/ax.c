@@ -178,7 +178,8 @@ static void field_note(Field* f, uint16_t v)
 }
 
 /* Which of the driver's per-millisecond writes land where, and when a note-on
- * arrives after millisecond 0 -- which this mixer's loop cannot act on. */
+ * arrives after millisecond 0. Until 2026-11-04 those after millisecond 0 on a
+ * voice that was not running at its start were never applied, and not counted. */
 static void census_update(uint16_t off, uint16_t val, uint16_t was, int ms)
 {
     field_note(&g_f_upd, off);
@@ -471,9 +472,20 @@ static void process_voice(CpuState* s, uint32_t addr, uint8_t* aram)
     pb_read(s, addr, &pb);
     apply_updates(s, &pb, 0);
     census_voice(addr, &pb);
-    if (!pb.w[PB_RUNNING]) { pb_write(s, addr, &pb); return; }
-    g_voices++;
-    if (g_verbose && g_voices <= 6)
+    /* A block that is not running may still be started by a later
+     * millisecond's updates -- a note-on the driver timed inside the frame --
+     * so it is skipped outright only when it has none. Dolphin's AX HLE
+     * applies every millisecond's updates whether the voice runs or not. */
+    if (!pb.w[PB_RUNNING]) {
+        if (!(((uint32_t)pb.w[PB_UPDATES + 5] << 16) | pb.w[PB_UPDATES + 6]) ||
+            !(pb.w[PB_UPDATES + 1] | pb.w[PB_UPDATES + 2] | pb.w[PB_UPDATES + 3] | pb.w[PB_UPDATES + 4])) {
+            pb_write(s, addr, &pb);
+            return;
+        }
+    } else {
+        g_voices++;
+    }
+    if (g_verbose && pb.w[PB_RUNNING] && g_voices <= 6)
         fprintf(stderr, "[ax] voice pb %08X fmt %04X loop %u addr %04X%04X..%04X%04X cur %04X%04X ratio %04X%04X ctrl %04X vol %04X/%d gains L %04X R %04X AL %04X AR %04X updates %u %u %u %u %u\n",
                 addr, pb.w[PB_AUDIO_ADDR + 1], pb.w[PB_AUDIO_ADDR], pb.w[PB_AUDIO_ADDR + 2], pb.w[PB_AUDIO_ADDR + 3],
                 pb.w[PB_AUDIO_ADDR + 4], pb.w[PB_AUDIO_ADDR + 5], pb.w[PB_AUDIO_ADDR + 6], pb.w[PB_AUDIO_ADDR + 7],
@@ -483,16 +495,24 @@ static void process_voice(CpuState* s, uint32_t addr, uint8_t* aram)
 
     v.pb = &pb;
     v.aram = aram;
-    v.stopped = 0;
 
     for (ms = 0; ms < 5; ms++) {
         uint16_t ctrl, vol;
         int16_t dvol;
         uint16_t* mx;
-        if (ms) apply_updates(s, &pb, ms);
-        if (!pb.w[PB_RUNNING]) break;
+        if (ms) {
+            uint16_t was = pb.w[PB_RUNNING];
+            apply_updates(s, &pb, ms);
+            if (!was && pb.w[PB_RUNNING]) { /* started inside the frame */
+                g_voices++;
+                census_voice(addr, &pb);
+            }
+        }
+        /* not running in this millisecond; a later one's updates may still start it */
+        if (!pb.w[PB_RUNNING]) continue;
 
         /* (re)load the voice's position and decoder state: an update may have changed them */
+        v.stopped = 0;
         v.fmt = pb.w[PB_AUDIO_ADDR + 1];
         v.looping = pb.w[PB_AUDIO_ADDR] != 0;
         v.loop = ((uint32_t)pb.w[PB_AUDIO_ADDR + 2] << 16) | pb.w[PB_AUDIO_ADDR + 3];
@@ -581,7 +601,7 @@ static void process_voice(CpuState* s, uint32_t addr, uint8_t* aram)
         pb.w[PB_ADPCM + 19] = (uint16_t)v.yn2;
         pb.w[PB_SRC + 2] = (uint16_t)frac;
         for (i = 0; i < 4; i++) pb.w[PB_SRC + 3 + i] = (uint16_t)last[i];
-        if (v.stopped) { pb.w[PB_RUNNING] = 0; break; }
+        if (v.stopped) pb.w[PB_RUNNING] = 0; /* the rest of the frame's updates still apply */
     }
     pb_write(s, addr, &pb);
 }
