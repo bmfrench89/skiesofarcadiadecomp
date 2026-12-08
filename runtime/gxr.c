@@ -3108,6 +3108,11 @@ static void copy_to_texture(const DrawCmd* D, CpuState* s, uint32_t dest_reg, ui
      * texture-copy shadow as well, which it would have no reason to do if a
      * texture copy were unfiltered. */
     int filtered = !(D->cp_f_up == 0 && D->cp_f_dn == 0 && D->cp_f_mid == 64);
+    /* With no alpha plane (pixel format not RGBA6_Z24) the console reads every
+     * pixel's alpha as 255, whatever byte we kept: the Albatross's pause menu
+     * copies the frame to RGB5A3 at RGB8_Z24, and the kept bytes turned its
+     * texels 4-bit and translucent, the alpha-0 ones failing its alpha test. */
+    int no_alpha = (D->cp_pe & 7u) != 1u;
     int ytop = y0 < 0 ? 0 : y0;
     int ybot = y0 + h - 1 > EFB_H - 1 ? EFB_H - 1 : y0 + h - 1;
     int x, y;
@@ -3177,6 +3182,7 @@ static void copy_to_texture(const DrawCmd* D, CpuState* s, uint32_t dest_reg, ui
                     memcpy(px, efb[sy][sx], 4);
                     if (filtered) filter_sample(D, sx, sy, ytop, ybot, px);
                 }
+                if (no_alpha) px[3] = 255;
             }
             if (intensity) {
                 /* Bounded: three bytes weighted to at most 235.7, never NaN (L6). */
@@ -3840,7 +3846,7 @@ static void enqueue_copy(CpuState* s, const uint32_t* bp, uint32_t v)
     D->s = s;
     D->cp_image = NULL;
     D->cp_v = v; D->cp_tl = bp[0x49]; D->cp_wh = bp[0x4A]; D->cp_dest = bp[0x4B]; D->cp_stride = bp[0x4D];
-    D->cp_ar = bp[0x4F]; D->cp_gb = bp[0x50]; D->cp_z = bp[0x51];
+    D->cp_ar = bp[0x4F]; D->cp_gb = bp[0x50]; D->cp_z = bp[0x51]; D->cp_pe = bp[0x43];
     D->cp_f_up = f_up; D->cp_f_mid = f_mid; D->cp_f_dn = f_dn;
     if (to_screen && !interp_on()) D->cp_ring = CP_LAST; /* else the in-between copy ends the frame */
     if (to_screen && screen_read()) D->cp_ring |= CP_SYNC; /* H17h */
@@ -3929,7 +3935,7 @@ static void enqueue_copy(CpuState* s, const uint32_t* bp, uint32_t v)
         D->s = s;
         D->cp_image = NULL;
         D->cp_v = v; D->cp_tl = bp[0x49]; D->cp_wh = bp[0x4A]; D->cp_dest = bp[0x4B]; D->cp_stride = bp[0x4D];
-        D->cp_ar = bp[0x4F]; D->cp_gb = bp[0x50]; D->cp_z = bp[0x51];
+        D->cp_ar = bp[0x4F]; D->cp_gb = bp[0x50]; D->cp_z = bp[0x51]; D->cp_pe = bp[0x43];
         D->cp_f_up = f_up; D->cp_f_mid = f_mid; D->cp_f_dn = f_dn;
         D->cp_ring = CP_LAST | CP_MID;
         if (g_interp_display && g_mid_real) D->cp_ring |= CP_REAL; /* H17c-b */
