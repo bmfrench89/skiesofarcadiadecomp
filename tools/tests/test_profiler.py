@@ -112,6 +112,8 @@ void battle_init(void) {} /* battle.c (R0): no battle here */
 void savext_init(void) {} /* savext.c (X2): no save here */
 void savenow_init(void) {} /* savenow.c (M7a) */
 void actions_init(void) {} /* actions.c (M7b) */
+void companion_init(void) {} /* companion.c (L12i-1) */
+void companion_update(const uint8_t* mem1) { (void)mem1; }
 /* the event track (E3): si.c's ends, and what main.c hands them to */
 const EventTrack* si_event_track(void) { return 0; }
 int si_replay_running(void) { return 0; }
