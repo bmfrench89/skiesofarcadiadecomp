@@ -42,12 +42,37 @@
 #include <string.h>
 #include <sys/stat.h>
 #include <unistd.h>
+#include "companion.h"
 #include "disc.h"
 #include "game.h"
 #include "import.h"
 
 int soa_run(int argc, char** argv);     /* runtime/game.c */
 extern const char soa_runtime_record[]; /* generated/runtime_seam.c, tools/android.py's */
+
+JNIEXPORT jboolean JNICALL
+Java_io_github_bmfrench89_soa_SoaActivity_nativeReadCompanionSnapshot(JNIEnv* env, jclass cls, jobject buf)
+{
+    void* dst;
+    jlong cap;
+    SoaCompanionSnapshot snap;
+    (void)cls;
+    if (!env || !buf) return JNI_FALSE;
+    dst = (*env)->GetDirectBufferAddress(env, buf);
+    cap = (*env)->GetDirectBufferCapacity(env, buf);
+    if (!dst || cap < (jlong)sizeof(SoaCompanionSnapshot)) return JNI_FALSE;
+    if (!companion_read_snapshot(&snap)) return JNI_FALSE;
+    memcpy(dst, &snap, sizeof snap);
+    return JNI_TRUE;
+}
+
+JNIEXPORT jboolean JNICALL
+Java_io_github_bmfrench89_soa_SoaActivity_nativeCompanionCommand(JNIEnv* env, jclass cls, jint cmd, jint arg)
+{
+    (void)env;
+    (void)cls;
+    return companion_enqueue_cmd((int32_t)cmd, (int32_t)arg) ? JNI_TRUE : JNI_FALSE;
+}
 
 static int g_pipe[2] = {-1, -1};
 static FILE* g_log;
@@ -178,7 +203,6 @@ void __wrap__Exit(int status) { finish(status); }
     "This app plays Skies of Arcadia Legends from your own disc, with two files your PC makes from it.\n\n"        \
     "First the game library, libsoa_game.so, which Setup makes for this phone. Copy it to this phone (its "       \
     "Download folder is fine), then pick it."
-#define MODS_NOTE "Mods are not on Android yet."
 #define DISC_PROMPT                                                                                                 \
     "Now the disc: the store your PC made of it (GEAE8P.soadisc, the better choice, since it can tell when a copy " \
     "is damaged), or an image of it (.iso or .gcm). Copy it to this phone, then pick it. It is read where it is, " \
@@ -1049,7 +1073,7 @@ static void library(int forced)
             static const char* const another[] = {"Pick another", QUIT};
             static const char* const choose[] = {"Pick a new one", QUIT, "Keep this one"};
             int a;
-            snprintf(text, sizeof text, "%s%s%s\n\n%s", said, said[0] ? "\n\n" : "", LIB_PROMPT, MODS_NOTE);
+            snprintf(text, sizeof text, "%s%s%s", said, said[0] ? "\n\n" : "", LIB_PROMPT);
             a = keep ? box(text, choose, 3) : box(text, again ? another : first, 2);
             if (a == 1) finish(0);
             if (keep && a == 2) {
@@ -1474,8 +1498,8 @@ static _Noreturn void run(int argc, char** argv, char* disc_path, const char* di
     tidy(disc_uri, disc_path);
     snprintf(ini, sizeof ini, "%s/soa.ini", g.root);
     if (!g.check && !exists(ini)) {
-        if (import_write_text(ini, "render = 1\n", why, sizeof why) == 0)
-            fprintf(stderr, "[import] wrote %s: render = 1\n", ini);
+        if (import_write_text(ini, "render = 1\ngpu = vulkan\n", why, sizeof why) == 0)
+            fprintf(stderr, "[import] wrote %s: render = 1, gpu = vulkan\n", ini);
         else
             fprintf(stderr, "[import] %s\n", why);
     }
@@ -1506,6 +1530,11 @@ int SDL_main(int argc, char** argv)
         _exit(1);
     }
     setenv("SOA_ROOT", root, 1);
+    if (!getenv("SOA_MODS")) {
+        struct stat st;
+        snprintf(path, sizeof path, "%s/mods", root);
+        if (stat(path, &st) == 0 && S_ISDIR(st.st_mode)) setenv("SOA_MODS", path, 1);
+    }
     logs_start();
     fprintf(stderr, "[android] data root %s\n", root);
     fprintf(stderr, "[android] runtime record %s\n", soa_runtime_record);

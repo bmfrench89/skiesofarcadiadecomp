@@ -30,6 +30,8 @@
 #include <SDL3/SDL.h>
 #include "cpu.h"
 #include "gxr.h"
+#include "gxv.h"
+#include "interp_rate.h"
 #include "picture.h"
 #include "plat.h"
 #include "clock.h"
@@ -52,6 +54,7 @@ int tick_turbo_now(void);
 int tick_turbo_toggle(void);
 void clock_pause(int on);
 void audio_set_muted(int on);
+void gxv_present_suspend(void);
 
 /* ---- SDL's start, shared with audio_sdl.c ----------------------------------
  * The window's thread and the sound's both start parts of SDL, and SDL's
@@ -91,7 +94,13 @@ static unsigned g_mid_ivl;
 static plat_a32 g_shown_mid, g_shown_cut, g_shown_none;
 static uint8_t* g_scaled; /* the texture's contents, client-sized */
 static int g_bw, g_bh;
-static Uint32 g_wake; /* the event type that wakes this thread: data 1 fullscreen, 2 the motor, 3 the menu */
+static Uint32 g_wake; /* the event type that wakes this thread: data 1 fs, 2 motor, 3 menu, 4 fresh GPU frame */
+static int g_vk;      /* 1 when the GPU presents its own picture (V8: gxv's swap chain) */
+static int g_flash;   /* the flash limiter is on: the CPU decides its blend, even with the GPU presenting */
+static char g_interp_tell[80];
+static int g_interp_off;
+static unsigned g_interp_hz;
+static int g_pace_ready;
 
 /* ---- the paced presenter: window.c's H8, on SDL's renderer ---------------- */
 static unsigned g_interval = 2;  /* refreshes each frame is held */
@@ -170,7 +179,8 @@ static void present_report(void)
     char what[96];
     plat_lock(&g_times_lock);
     n = g_pt_n > 1 ? g_pt_n - 1 : 0;
-    snprintf(what, sizeof what, "sdl3 %s renderer", g_ren ? SDL_GetRendererName(g_ren) : "no");
+    snprintf(what, sizeof what, g_vk ? "vulkan swap chain, from the GPU" : "sdl3 %s renderer",
+             g_ren ? SDL_GetRendererName(g_ren) : "no");
     if (!n || !(d = (uint64_t*)malloc(n * sizeof *d))) {
         fprintf(stderr, "[present] %s: fewer than two frames presented\n", what);
         plat_unlock(&g_times_lock);
@@ -200,12 +210,21 @@ static void present_report(void)
         unsigned long long frames, held;
         double most;
         picture_filter_counts(g_filters, &frames, &held, &most);
-        fprintf(stderr, "[picture] %llu frame(s) filtered; the flash limiter held %llu back, and at most %.2f%% of the "
-                        "picture flashed more than three times in a second (the limit is under 25%%)\n",
-                frames, held, 100.0 * most);
+        if (g_vk && !g_flash)
+            fprintf(stderr, "[picture] the filters ran on the GPU, at the size it drew (V8b); [gxv] counts the frames\n");
+        else
+            fprintf(stderr, "[picture] %llu frame(s) filtered%s; the flash limiter held %llu back, and at most %.2f%% of the "
+                            "picture flashed more than three times in a second (the limit is under 25%%)\n",
+                    frames, g_vk ? " on the CPU for the flash limiter's decision, which the GPU applied (V8b)" : "", held,
+                    100.0 * most);
     }
     fprintf(stderr, "[present] %u failed present(s), %u failed resize(s)\n", g_present_failed, g_resize_failed);
-    if (gxr_interp())
+    if (gxr_interp() && g_vk) {
+        unsigned long long m, c, z;
+        gxv_present_interp_counts(&m, &c, &z);
+        fprintf(stderr, "[interp] shown by the GPU's presenter: %llu in-between images; %llu frames held at a cut, %llu "
+                        "with none (over budget, or not built)\n", m, c, z);
+    } else if (gxr_interp())
         fprintf(stderr, "[interp] shown: %ld in-between images; %ld frames held at a cut, %ld with none (over budget, or "
                         "not built); %ld frames replaced in the ring before they were shown\n",
                 (long)plat_load32(&g_shown_mid), (long)plat_load32(&g_shown_cut), (long)plat_load32(&g_shown_none),
@@ -237,9 +256,39 @@ static double refresh_ms(void)
  * rather than a promise. */
 static void set_vsync(void)
 {
+    if (g_vk) {
+        g_vsync = (int)g_interval; /* FIFO presents one refresh per interval inside gxv_present */
+        return;
+    }
+    if (!g_ren) { g_vsync = 0; return; }
     if (SDL_SetRenderVSync(g_ren, (int)g_interval)) g_vsync = (int)g_interval;
     else if (SDL_SetRenderVSync(g_ren, 1)) g_vsync = 1;
     else g_vsync = 0;
+}
+
+static unsigned monitor_hz(void)
+{
+    double ms = g_refresh_ms > 0.0 ? g_refresh_ms : refresh_ms();
+    return ms > 0.0 ? interp_rate_round(1000.0 / ms) : 0u;
+}
+
+static void interp_tell(void)
+{
+    static int was = -1;
+    int now, cap = gxr_interp_cap();
+    char line[120];
+    if (!gxr_interp() || !g_pace_ready) return;
+    now = g_interp_off ? 2 : !gxr_interp_running() ? 0 : cap ? 1000 + cap : 1;
+    if (now == was) return;
+    if (now == 2) snprintf(line, sizeof line, "Smooth motion off: %s", g_interp_tell);
+    else if (now == 0) snprintf(line, sizeof line, "Smooth motion paused: the game is running behind");
+    else if (cap) snprintf(line, sizeof line, "Smooth motion: %d images a second, the game is running behind", cap);
+    else if (was == 0) snprintf(line, sizeof line, "Smooth motion on again");
+    else if (g_interp_hz) snprintf(line, sizeof line, "Smooth motion: %u images a second, the display's rate", g_interp_hz);
+    else snprintf(line, sizeof line, "Smooth motion: 60 images a second");
+    menu_notice(line, 4000);
+    fprintf(stderr, "[notice] frame %ld: %s\n", gxr_presented(), line);
+    was = now;
 }
 
 /* H17b: in-between images are shown where the display is at a whole multiple
@@ -251,6 +300,40 @@ static void interp_pace(double hz)
     const char* why = NULL;
     unsigned n = present_interp(hz);
     if (!gxr_interp()) return;
+    if (gxr_interp_display() && g_vk) {
+        unsigned rate = monitor_hz();
+        if (!rate) rate = interp_rate_round(hz);
+        if (g_turbo_shown) why = "turbo is on, which shows 60 real frames a second instead";
+        else if (rate < INTERP_RATE_MIN) why = "the display refreshes under 30 times a second";
+        gxr_interp_rate(why ? 0u : rate);
+        gxv_present_display(why ? 0u : rate);
+        g_mid_ivl = why ? 0 : 1;
+        gxv_present_interp(g_mid_ivl);
+        gxr_interp_show(!why);
+        if (!why) {
+            g_interval = 1;
+            set_vsync();
+        }
+        g_interp_off = why != NULL;
+        g_interp_hz = rate;
+        snprintf(g_interp_tell, sizeof g_interp_tell, "%s",
+                 g_turbo_shown ? "turbo is on" : "the display refreshes under 30 times a second");
+        if (said != (int)(why ? 0 : rate)) {
+            said = (int)(why ? 0 : rate);
+            if (!why)
+                fprintf(stderr, "[interp] in-between images at the display's own rate, %u Hz, one image a refresh (H17c-b); "
+                                "the newest frame reaches the screen up to a frame later than without\n", rate);
+            else
+                fprintf(stderr, "[interp] in-between images not shown, so none is built: %s (%u Hz)\n", why, rate);
+        }
+        return;
+    }
+    if (gxr_interp_display()) {
+        static int told;
+        if (!told++)
+            fprintf(stderr, "[interp] SOA_INTERP=display needs the GPU's presenter; one in-between image at 60, 120, 180 "
+                            "or 240 Hz, as SOA_INTERP=1\n");
+    }
     /* a check's knob: shown at any rate, one refresh an image, so the path runs on a display that
      * cannot pace it evenly (85 Hz); never for play */
     if (!n && getenv("SOA_INTERP_ANYRATE") && atoi(getenv("SOA_INTERP_ANYRATE"))) n = 1;
@@ -262,6 +345,15 @@ static void interp_pace(double hz)
         if (g_vsync != (int)n) why = "the renderer's vsync cannot hold the refreshes it needs";
     }
     g_mid_ivl = why ? 0 : n;
+    g_interp_off = why != NULL;
+    g_interp_hz = 0;
+    if (why && !n)
+        snprintf(g_interp_tell, sizeof g_interp_tell, "the display is at %.0f Hz; interp = display serves any rate", hz);
+    else if (why && g_turbo_shown)
+        snprintf(g_interp_tell, sizeof g_interp_tell, "turbo is on");
+    else if (why)
+        snprintf(g_interp_tell, sizeof g_interp_tell, "this presenter cannot pace them");
+    if (g_vk) gxv_present_interp(g_mid_ivl);
     gxr_interp_show(g_mid_ivl != 0);
     if (said != (int)g_mid_ivl) {
         said = (int)g_mid_ivl;
@@ -293,6 +385,11 @@ static void wake(int what)
     e.type = g_wake;
     e.user.code = what;
     SDL_PushEvent(&e); /* the one SDL call made from other threads: SDL says it may be */
+}
+
+static void fresh_signal(void)
+{
+    if (g_open && g_wake) wake(4);
 }
 
 static void motor(unsigned speed)
@@ -483,6 +580,7 @@ static void set_fullscreen(int on)
 static void close_window(void)
 {
     g_open = 0;
+    if (g_vk) gxv_on_publish(NULL);
     si_set_motor_window(0);
     si_motor_stop();
     apply_motor();
@@ -493,13 +591,23 @@ static void close_window(void)
     _exit(0);
 }
 
+static int present_overlay(uint8_t* bgra, int w, int h, int stride)
+{
+    int px, py, pw, ph, j, drew;
+    if (!overlay_take() || !gxv_present_picture(&px, &py, &pw, &ph)) return menu_draw_overlay(bgra, w, h, stride);
+    for (j = 0; j < h; j++) memset(bgra + (size_t)j * (size_t)stride, 0, (size_t)w * 4);
+    drew = overlay_draw(bgra, w, h, stride, px, py, pw, ph, 1);
+    return menu_draw_overlay_over(bgra, w, h, stride) || drew;
+}
+
 /* The renderer's newest frame into g_bgra and through P5a's filters, timed
  * at the display's clock so the flash limiter counts seconds as shown. */
-static void filter_image(uint64_t t0, const uint8_t* src, int w, int h)
+static double filter_image(uint64_t t0, const uint8_t* src, int w, int h)
 {
     int x, y;
+    double a = 1.0;
     if (!g_bgra) g_bgra = (uint8_t*)malloc((size_t)EFB_W * EFB_H * 4);
-    if (!g_bgra) return;
+    if (!g_bgra) return 1.0;
     for (y = 0; y < h; y++) {
         const uint8_t* s = src + (size_t)y * EFB_W * 4;
         uint8_t* d = g_bgra + (size_t)y * w * 4;
@@ -507,21 +615,22 @@ static void filter_image(uint64_t t0, const uint8_t* src, int w, int h)
     }
     if (g_filters) {
         static unsigned logged;
-        double a = picture_filter(g_filters, g_bgra, w, h, (double)t0 / plat_mono_hz());
+        a = picture_filter(g_filters, g_bgra, w, h, (double)t0 / plat_mono_hz());
         if (a < 1.0 && logged++ < 20)
             fprintf(stderr, "[picture] frame %ld: held back from a flash, shown %.0f%% of the way%s\n", gxr_presented(),
                     100.0 * a, logged == 20 ? " (the last of these lines)" : "");
     }
     g_shown_w = w;
     g_shown_h = h;
+    return a;
 }
 
-static void filter_on_cpu(uint64_t t0)
+static double filter_on_cpu(uint64_t t0)
 {
     int w, h;
     const uint8_t* src = g_ring_on ? g_frame.real : gxr_screen(&w, &h);
     if (g_ring_on) { w = g_frame.w; h = g_frame.h; }
-    filter_image(t0, src, w, h);
+    return filter_image(t0, src, w, h);
 }
 
 /* g_bgra into a client-sized texture where picture_layout puts it, nearest
@@ -564,6 +673,17 @@ static void sdl_present(int w, int h)
 static void present(int fresh)
 {
     g_pw_t0 = plat_mono_raw();
+    if (g_vk) {
+        int w = 0, h = 0;
+        double a = fresh && g_flash ? filter_on_cpu(g_pw_t0) : 1.0;
+        if (gxv_present(fresh, g_interval, g_scaler, a, &w, &h)) {
+            g_shown_w = w;
+            g_shown_h = h;
+            note_present_work();
+            note_present();
+        }
+        return;
+    }
     if (fresh && g_ring_on && g_mid_ivl) {
         /* H17b: the in-between image for one 60 Hz refresh, unless the frame
          * is a cut or had none; the frame's own present then waits on vsync */
@@ -730,6 +850,8 @@ static void on_event(const SDL_Event* e)
         on_focus(1);
         break;
     case SDL_EVENT_WINDOW_PIXEL_SIZE_CHANGED:
+    case SDL_EVENT_WINDOW_RESTORED:
+    case SDL_EVENT_DID_ENTER_FOREGROUND:
         g_resized = 1;
         break;
     case SDL_EVENT_RENDER_DEVICE_RESET:
@@ -743,13 +865,16 @@ static void on_event(const SDL_Event* e)
         break;
     case SDL_EVENT_WINDOW_ENTER_FULLSCREEN:
         g_fullscreen = 1;
+        g_resized = 1;
         break;
     case SDL_EVENT_WINDOW_LEAVE_FULLSCREEN:
         g_fullscreen = 0;
+        g_resized = 1;
         break;
     case SDL_EVENT_WINDOW_DISPLAY_CHANGED:
     case SDL_EVENT_DISPLAY_CURRENT_MODE_CHANGED: {
         double hz;
+        if (!g_pace_ready) break;
         g_refresh_ms = refresh_ms();
         pace(g_turbo_shown ? 60 : 30);
         hz = g_refresh_ms > 0.0 ? 1000.0 / g_refresh_ms : 60.0;
@@ -814,6 +939,7 @@ static bool SDLCALL lifecycle_watch(void* userdata, SDL_Event* e)
     if (e->type == SDL_EVENT_WILL_ENTER_BACKGROUND) {
         si_motor_stop();
         clock_pause(1);
+        if (g_vk) gxv_present_suspend();
     } else if (e->type == SDL_EVENT_DID_ENTER_FOREGROUND) {
         clock_pause(0);
     }
@@ -832,20 +958,32 @@ static void ui_thread(void* arg)
     g_wake = SDL_RegisterEvents(1);
     SDL_AddEventWatch(lifecycle_watch, NULL);
     if (!g_scale) g_scale = fit_scale();
-    g_win = SDL_CreateWindow("Skies of Arcadia Legends -- native", 640 * g_scale, 480 * g_scale,
-                             SDL_WINDOW_RESIZABLE | SDL_WINDOW_HIGH_PIXEL_DENSITY);
-    if (!g_win || !(g_ren = SDL_CreateRenderer(g_win, NULL))) {
-        headless(g_win ? "SDL could not make a renderer" : "SDL could not make a window", SDL_GetError());
-        return;
-    }
-    g_mouse_at = SDL_GetTicks();
-    read_layout();
     {
+        const char* p = getenv("SOA_PRESENTER");
         const char* fs = getenv("SOA_FULLSCREEN");
         const char* sc = getenv("SOA_SCALER");
         const char* uf = getenv("SOA_UNFOCUSED");
-        const SDL_DisplayMode* m = SDL_GetCurrentDisplayMode(SDL_GetDisplayForWindow(g_win));
+        const SDL_DisplayMode* m;
+        int want_vk = gxv_running() && !(p && (!strcmp(p, "sdl") || !strcmp(p, "cpu") || !strcmp(p, "gdi") || !strcmp(p, "dxgi")));
+        int cw = 0, ch = 0;
         double hz;
+        SDL_WindowFlags base_flags = SDL_WINDOW_RESIZABLE | SDL_WINDOW_HIGH_PIXEL_DENSITY;
+        if (want_vk) {
+            g_win = SDL_CreateWindow("Skies of Arcadia Legends -- native", 640 * g_scale, 480 * g_scale,
+                                     base_flags | SDL_WINDOW_VULKAN);
+            if (!g_win) {
+                fprintf(stderr, "[window] SDL could not make a Vulkan window (%s); falling back to SDL renderer\n",
+                        SDL_GetError());
+                want_vk = 0;
+            }
+        }
+        if (!g_win) g_win = SDL_CreateWindow("Skies of Arcadia Legends -- native", 640 * g_scale, 480 * g_scale, base_flags);
+        if (!g_win) {
+            headless("SDL could not make a window", SDL_GetError());
+            return;
+        }
+        g_mouse_at = SDL_GetTicks();
+        read_layout();
         if (uf && !strcmp(uf, "mute")) g_unfocused_mute = 1;
         else if (uf && !strcmp(uf, "pause")) g_unfocused_pause = 1;
         else if (uf && *uf && strcmp(uf, "run"))
@@ -862,15 +1000,9 @@ static void ui_thread(void* arg)
             if (picture_filters_any(&pf) && (g_filters = picture_filters_new(&pf)) != NULL) {
                 picture_filters_name(&pf, text, sizeof text);
                 fprintf(stderr, "[picture] %s\n", text);
+                g_flash = pf.flash_limit;
             }
         }
-        g_refresh_ms = refresh_ms();
-        hz = g_refresh_ms > 0.0 ? 1000.0 / g_refresh_ms : 60.0;
-        pace(30); /* a 30-a-second frame held a whole number of refreshes only where the rate is a multiple of 30 (H9) */
-        hle_on_report(present_report);
-        fprintf(stderr, "[window] the display refreshes every %.2f ms (%.1f Hz; the mode says %.2f Hz)%s\n", g_refresh_ms,
-                hz, m ? (double)m->refresh_rate : 0.0,
-                g_interval == 1 ? ", not a multiple of 30: each frame takes the next refresh" : "");
         /* a phone's game fills its screen, past the system bars, unless soa.ini or
          * the environment says fullscreen = 0: only that leaves room for the
          * picture at 2x on a screen 1080 tall */
@@ -879,15 +1011,66 @@ static void ui_thread(void* arg)
 #else
         if (fs && atoi(fs)) set_fullscreen(1);
 #endif
+        SDL_SyncWindow(g_win);
+        if (want_vk) {
+            char why_vk[256];
+            PicTables tables;
+            SDL_GetWindowSizeInPixels(g_win, &cw, &ch);
+            if (cw < 1 || ch < 1) {
+                cw = 640 * g_scale;
+                ch = 480 * g_scale;
+            }
+            if (g_filters) picture_filter_tables(g_filters, &tables);
+            if (g_filters && !gxv_present_filters(&tables)) {
+                fprintf(stderr, "[window] the GPU's filter pass could not be made; presenting with SDL\n");
+            } else if (gxv_present_open(NULL, g_win, cw, ch, why_vk, sizeof why_vk)) {
+                g_vk = 1;
+                gxv_present_overlay(present_overlay);
+                gxv_on_publish(fresh_signal);
+            } else {
+                fprintf(stderr, "[window] the GPU presenter could not start: %s; presenting with SDL\n", why_vk);
+            }
+        }
+        if (!g_vk) {
+            if (want_vk) {
+                int was_fs = g_fullscreen;
+                SDL_DestroyWindow(g_win);
+                g_fullscreen = 0;
+                g_win = SDL_CreateWindow("Skies of Arcadia Legends -- native", 640 * g_scale, 480 * g_scale, base_flags);
+                if (!g_win) {
+                    headless("SDL could not make a window", SDL_GetError());
+                    return;
+                }
+                if (was_fs) set_fullscreen(1);
+                SDL_SyncWindow(g_win);
+            }
+            if (!(g_ren = SDL_CreateRenderer(g_win, NULL))) {
+                headless("SDL could not make a renderer", SDL_GetError());
+                return;
+            }
+        }
+        m = SDL_GetCurrentDisplayMode(SDL_GetDisplayForWindow(g_win));
+        g_refresh_ms = refresh_ms();
+        hz = g_refresh_ms > 0.0 ? 1000.0 / g_refresh_ms : 60.0;
+        g_pace_ready = 1;
+        pace(30); /* a 30-a-second frame held a whole number of refreshes only where the rate is a multiple of 30 (H9) */
+        hle_on_report(present_report);
+        fprintf(stderr, "[window] the display refreshes every %.2f ms (%.1f Hz; the mode says %.2f Hz)%s\n", g_refresh_ms,
+                hz, m ? (double)m->refresh_rate : 0.0,
+                g_interval == 1 ? ", not a multiple of 30: each frame takes the next refresh" : "");
     }
     window_test_parse();
     read_input(); /* before the port can ask: an unread snapshot is the stick hard left and down */
     g_open = 1;
     si_set_motor_sink(motor);
     si_set_motor_window(1);
-    fprintf(stderr, "[window] open at %dx, presenting with SDL3's %s renderer (video %s), each frame held %u refresh(es)%s\n",
-            g_scale, SDL_GetRendererName(g_ren), SDL_GetCurrentVideoDriver(), g_interval,
-            g_vsync == (int)g_interval ? "" : g_vsync ? " by this loop, the renderer holding one" : " by this loop, the renderer holding none");
+    if (g_vk)
+        fprintf(stderr, "[window] open at %dx, presenting from the GPU with a Vulkan swap chain (video %s), each frame held %u refresh(es)\n",
+                g_scale, SDL_GetCurrentVideoDriver(), g_interval);
+    else
+        fprintf(stderr, "[window] open at %dx, presenting with SDL3's %s renderer (video %s), each frame held %u refresh(es)%s\n",
+                g_scale, SDL_GetRendererName(g_ren), SDL_GetCurrentVideoDriver(), g_interval,
+                g_vsync == (int)g_interval ? "" : g_vsync ? " by this loop, the renderer holding one" : " by this loop, the renderer holding none");
     for (;;) {
         SDL_Event e;
         long now;
@@ -919,15 +1102,27 @@ static void ui_thread(void* arg)
         }
         if (g_resized) {
             g_resized = 0;
-            if (g_shown_w) present(0); /* the last frame again, at the new size */
+            if (g_vk) {
+                int cw = 0, ch = 0;
+                SDL_GetWindowSizeInPixels(g_win, &cw, &ch);
+                if (cw > 0 && ch > 0) {
+                    gxv_present_resize(cw, ch);
+                    if (g_shown_w) present(0); /* the last frame again, at the new size */
+                }
+            } else if (g_shown_w) {
+                present(0); /* the last frame again, at the new size */
+            }
         }
         if (logged_resize) window_line(now);
         if (g_ring_on) {
             if (gxr_ring_take(&g_frame)) present(1);
+        } else if (g_vk) {
+            if (gxv_screen_fresh()) present(1);
         } else if (now != last) {
             last = now;
             present(1);
         }
+        interp_tell();
         SDL_WaitEventTimeout(NULL, 8);
     }
 }
@@ -937,10 +1132,12 @@ void window_start(void)
     static PlatThread t;
     const char* env = getenv("SOA_SCALE");
     if (env && atoi(env) > 0) g_scale = atoi(env);
-    /* The renderer's frames through the screen ring (H17b, B1), taken before
-     * the first command. */
-    gxr_ring_enable();
-    g_ring_on = 1;
+    /* The CPU renderer's frames through the screen ring (H17b, B1), taken before
+     * the first command; the GPU's presenter has its own. */
+    if (!gxv_running()) {
+        gxr_ring_enable();
+        g_ring_on = 1;
+    }
     if (!plat_thread_start(&t, ui_thread, NULL, 0)) {
         fprintf(stderr, "[window] cannot start the UI thread; the run continues headless\n");
         watchdog_fallback();

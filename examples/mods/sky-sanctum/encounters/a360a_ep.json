@@ -1,0 +1,118 @@
+{
+  "kind": "enp",
+  "record_size": 524,
+  "enemies": [
+    {
+      "id": 0,
+      "name": "Sanctum Sentry",
+      "record_size": 524,
+      "width": 2,
+      "depth": 2,
+      "element": 5,
+      "flags": 4039,
+      "counter_pct": 10,
+      "exp": 420,
+      "gold": 210,
+      "max_hp": 1450,
+      "unk_40": 18.0,
+      "elements": [12, 12, 10, 8, 12, 5],
+      "states": [100, 50, 0, 100, 100, 100, 100, 100, 100, 100, 100, 100, 100, 100, 100],
+      "danger": 300,
+      "effect": -1,
+      "state": 0,
+      "state_miss": 0,
+      "level": 35,
+      "will": 95,
+      "vigor": 65,
+      "agile": 28,
+      "quick": 140,
+      "attack": 320,
+      "defense": 210,
+      "mag_def": 195,
+      "hit": 105,
+      "dodge": 10,
+      "drops": [
+        {"prob": 30, "amount": 1, "item": 240}
+      ],
+      "ai": [
+        {"type": "branch", "condition": 25, "target_task": 4},
+        {"type": "action", "action": 550, "target": 2},
+        {"type": "action", "action": 551, "target": -1},
+        {"type": "action", "action": 504, "target": 2}
+      ]
+    },
+    {
+      "id": 1,
+      "name": "Aether Wisp",
+      "record_size": 524,
+      "width": 1,
+      "depth": 1,
+      "element": 3,
+      "flags": 4039,
+      "counter_pct": 5,
+      "exp": 380,
+      "gold": 190,
+      "max_hp": 980,
+      "unk_40": 16.0,
+      "elements": [15, 10, 12, 4, 10, 8],
+      "states": [100, 50, 0, 100, 100, 100, 100, 100, 100, 100, 100, 100, 100, 100, 100],
+      "danger": 280,
+      "effect": -1,
+      "state": 0,
+      "state_miss": 0,
+      "level": 34,
+      "will": 135,
+      "vigor": 55,
+      "agile": 32,
+      "quick": 165,
+      "attack": 240,
+      "defense": 175,
+      "mag_def": 240,
+      "hit": 100,
+      "dodge": 14,
+      "drops": [
+        {"prob": 25, "amount": 1, "item": 240}
+      ],
+      "ai": [
+        {"type": "branch", "condition": 30, "target_task": 2},
+        {"type": "action", "action": 510, "target": 2}
+      ]
+    }
+  ],
+  "formations": [
+    {"id": 0, "initiative": 14, "magic_exp": 4, "enemies": [0, 1]},
+    {"id": 1, "initiative": 14, "magic_exp": 6, "enemies": [0, 0, 1]},
+    {"id": 2, "initiative": 19, "magic_exp": 5, "enemies": [1, 1, 1]}
+  ],
+  "ect": {
+    "kind": "ect",
+    "zones": [
+      {"zone": 1, "stage": 2, "rate": 0, "entries": []},
+      {
+        "zone": 2,
+        "stage": 2,
+        "rate": 18,
+        "entries": [
+          {"formation": 0, "weight": 45},
+          {"formation": 1, "weight": 35},
+          {"formation": 2, "weight": 20}
+        ]
+      },
+      {
+        "zone": 3,
+        "stage": 2,
+        "rate": 18,
+        "entries": [
+          {"formation": 0, "weight": 40},
+          {"formation": 1, "weight": 40},
+          {"formation": 2, "weight": 20}
+        ]
+      },
+      {"zone": 4, "stage": 2, "rate": 0, "entries": []},
+      {"zone": 5, "stage": 2, "rate": 0, "entries": []},
+      {"zone": 6, "stage": 2, "rate": 0, "entries": []},
+      {"zone": 7, "stage": 2, "rate": 0, "entries": []},
+      {"zone": 8, "stage": 2, "rate": 0, "entries": []}
+    ]
+  }
+}

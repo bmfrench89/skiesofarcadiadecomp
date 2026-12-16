@@ -417,23 +417,25 @@ a check go green. That mistake cost a day: the manifest was first created from
 a render nobody had looked at, so eight of twenty-three frames pinned
 washed-out colour and a correct fix would have failed the suite.
 
-## Where the last session stopped (2026-10-27)
+## Where the last session stopped (2026-12-16)
 
 ### Start here (for the next session)
 
-**State.** `main` holds the event track's spec, E1 and E2 (2026-10-24 to 25), the two 60 fps defect fixes, H17c's
-spec, H17c-a, H17c-b, H17d, H17e, H17f's finding and H17g's first part (2026-10-25), and H17h, H17i's
-finding, H17j's first look, H17k, H18a in part, H18d's knob and E3 (2026-10-26), and the night of 2026-10-26
-to 27 the 60 fps review's fixes, Setup's example mods kept out of a player's install, WS0's first look, the owner's
-D-46 ("Narrow to mods") and D-47 (the CC0 decompilation's 839 names and 17 notes, `docs/research/ogdanimal-decomp/`),
-milestone 3's first two mods -- `mods/battle-boosts` (R4) and `mods/difficulty` (R3), to
-`docs/specs/battle-mods.md` -- Setup's two defects from the distribution review, M20, drawing for mods
-(`docs/specs/mod-overlay.md`), R5, `mods/battle-info` on it (`docs/specs/battle-info.md`), and K11's static
-research (`docs/research/k11-story-keys.md`), pushed. The full pre-push
-suite passes: 2014 tests in 104 files (1973
-passed, 41 skipped here; 791 skip with MSVC hidden, so 750 want MSVC). Nothing is
-uncommitted but the owner's `.vscode/`. One session committed to this checkout; use the `orient` skill before
-choosing work.
+**State.** Following the owner's **D-48** direction (`docs/PLAN-NEXT.md` §0, superseding D-46's Android/play-path freeze), Windows + Android parity and the Cross-Platform Custom Content Expansion pipeline are both active and verified end-to-end on Windows (`gen\soa.exe`) and on the physical **AYN Thor (`9fbfa2d1`)**:
+
+- **`X4` & Dynamic FST Warps** (`runtime/battle.c`, `runtime/actions.c`, `runtime/disc.c`, `config/hle.txt`, `config/seam.txt`): custom enemy/event ID caps lifted and dynamic map warps wired across both single-exe Windows and Android split-seam (`runtime_seam.c` / `runtime.map`).
+- **`L12f` (SDL3 + Adreno 740 Vulkan)**: Android presents over SDL3 with Vulkan (`SOA_GPU=vulkan`) verified live on AYN Thor's `Adreno (TM) 740` (`Vulkan 1.3.128`, 120 frames presented cleanly), alongside Windows host `gpuspike.py selftest` and `scenario.py replay` passing.
+- **`L12g` (Android Mods)**: `tools/soa/android_mods.py` and `tools/android.py push-mods` cross-compile `mod.c` -> `android/<abi>/mod.so` via llvm-mingw + `vendor/android-sysroot`, stage `content.json` mods via `tools/mod.py stage`, and push virtual FST assets cleanly onto `files/mods/`.
+- **`L12i-1` (AYN Thor Dual-Screen Companion)** (`docs/specs/android-dual-screen.md`, `runtime/companion.c`, `runtime/companion.h`, `SoaCompanionPresentation.java`, `SoaActivity.java`): in-process Presentation attaches to Display `4` (`"Screen-2"`, `1080x1240` physical / `1240x1080` landscape) with zero-allocation seqlock snapshot polling and safe-point command queue (`nativeReadCompanionSnapshot`, `nativeCompanionCommand`, matched in `proguard-rules.pro` and `test_android_jni.py`).
+- **Custom Content Pipeline (`T4`, `T5`, `mld.py`, `I7`) & `examples/mods/sky-sanctum/`**: `.sct` assembler/injector (`tools/sct.py`), `.evp`/`.enp`/`.ect` builder (`tools/evp.py`), `.mld` object/delta patcher (`tools/mld.py`), and `content.json` multi-mod stager (`tools/soa/content_build.py`). On AYN Thor (`9fbfa2d1`), `sky-sanctum`'s `android/arm64-v8a/mod.so` and all 24 virtual FST files (`a099a.mld`, `a360a`/`a360b`, `me099a..m,o..q`, `epevent.evp`) load alongside the 6 shipped mods with `Adreno (TM) 740` Vulkan and Display 4 companion active.
+
+**Next, in order (`docs/PLAN-NEXT.md` §0):**
+1. **`L12i-2`**: wire `kmap` & custom quest/flag hooks onto the Display 4 companion (`docs/specs/android-dual-screen.md`).
+2. **`L12e`**: optional phone touch overlay for single-screen Android play.
+3. **`T8`**: custom 3D `glTF` -> `.mld` mesh compiler for custom island/dungeon geometry.
+4. **Full Sky Sanctum playtest** on both AYN Thor (`9fbfa2d1`) and Windows PC (overworld island 4099 near Sailors' Island -> `360a`/`360b` dungeon -> Event Battle 250 Aether Warden).
+
+**Earlier session notes (2026-10-27) kept below for reference:**
 
 **What the night of 2026-10-26 to 27 built, in order** (each with its FINDINGS entry):
 

@@ -1,0 +1,66 @@
+{
+  "kind": "evp",
+  "enemies": [
+    {
+      "id": 247,
+      "name": "Aether Warden",
+      "record_size": 524,
+      "width": 2,
+      "depth": 2,
+      "element": 5,
+      "flags": 4037,
+      "counter_pct": 20,
+      "exp": 4500,
+      "gold": 2500,
+      "max_hp": 18000,
+      "unk_40": 18.0,
+      "elements": [15, 12, 12, 3, 12, 2],
+      "states": [10, 10, 0, 10, 10, 0, 0, 5, 10, 10, 10, 10, 10, 10, 10],
+      "danger": 500,
+      "effect": -1,
+      "state": 0,
+      "state_miss": 0,
+      "level": 55,
+      "will": 180,
+      "vigor": 120,
+      "agile": 35,
+      "quick": 210,
+      "attack": 620,
+      "defense": 360,
+      "mag_def": 350,
+      "hit": 115,
+      "dodge": 12,
+      "drops": [
+        {"prob": 100, "amount": 1, "item": 291}
+      ],
+      "ai": [
+        {"type": "branch", "condition": 19, "target_task": 5},
+        {"type": "branch", "condition": 25, "target_task": 7},
+        {"type": "branch", "condition": 24, "target_task": 8},
+        {"type": "action", "action": 550, "target": 2},
+        {"type": "action", "action": 250, "target": 2},
+        {"type": "action", "action": 551, "target": -1},
+        {"type": "action", "action": 21, "target": -1},
+        {"type": "action", "action": 516, "target": 2}
+      ]
+    }
+  ],
+  "events": [
+    {
+      "id": 250,
+      "magic_exp": 16,
+      "party": [
+        {"id": 0, "x": 4, "z": 8},
+        {"id": 1, "x": 6, "z": 8},
+        {"id": 2, "x": 3, "z": 7},
+        {"id": 5, "x": 7, "z": 7}
+      ],
+      "enemies": [
+        {"id": 247, "x": 5, "z": 2}
+      ],
+      "initiative": 200,
+      "defeat_rule": 0,
+      "escape_rule": 1
+    }
+  ]
+}

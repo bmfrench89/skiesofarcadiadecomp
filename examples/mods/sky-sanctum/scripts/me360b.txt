@@ -1,0 +1,84 @@
+# Sky Sanctum Core (360b) — Restoration Crystal, exit to 360a, Boss Altar (Event 250).
+init:
+    EVAL (1)
+    EVENT_LOCK
+    OP_93 (1)
+    OP_92 (1)
+    OP_77 (0) (-16.0) (-1.0) (19.0) (120)
+    OP_74 (12) (26) (41.3) (DEF) (DEF) (DEF) (0)
+    FLAG_CLR 1857
+    RETURN
+
+loop:
+    EVAL (1)
+    IF_FLAG !1857 {
+        FADEIN (30)
+        FLAG_SET 1857
+        EVENT_UNLOCK
+    }
+    IF (sys[15] == 10000 && FLAG[1860] == 1) {
+        EVENT_LOCK
+        FLAG_CLR 1860
+        FLAG_SET 24578
+        MSG "The Aether Warden has been vanquished! The Sky Sanctum resonates in peace."
+        EVENT_UNLOCK
+    }
+    RETURN
+
+M03001:
+    EVAL (1)
+    EVENT_LOCK
+    ENTER (sys[10])
+    WAIT? (1)
+    DEFMO (sys[10]) (1) (DEF) (1)
+    OP_201
+    OP_202
+    MSG "Sanctum Crystal: Your party's HP and MP have been restored."
+    ACTRET (sys[10])
+    EVENT_UNLOCK
+    RETURN
+
+M06001:
+    EVAL (1)
+    EVENT_LOCK
+    ENTER (sys[10])
+    WAIT? (1)
+    DEFMO (sys[10]) (1) (DEF) (1)
+    FADEOUT (30)
+    WAIT? (30)
+    ACTRET (sys[10])
+    WARP "me360a.sct"
+    EVENT_UNLOCK
+    RETURN
+
+M06002:
+    EVAL (1)
+    EVENT_LOCK
+    ENTER (sys[10])
+    WAIT? (1)
+    DEFMO (sys[10]) (1) (DEF) (1)
+    IF_FLAG !24578 {
+        MSG "Aether Warden: Intruders of the sky... witness the shifting Moon Stones!"
+        FLAG_SET 1860
+        FADEOUT (30)
+        WAIT? (30)
+        ACTRET (sys[10])
+        BATTLE 1, 250, 2, 3
+    } else {
+        MSG "The Sanctum Altar pulses. Challenge the Aether Warden again?"
+        CHOICE (2) "[Challenge again]\n[Step back]"
+        SWITCH (sys[9]) 0->.rematch default->.cancel
+    }
+    GOTO -> .end
+.rematch:
+    FLAG_SET 1860
+    FADEOUT (30)
+    WAIT? (30)
+    ACTRET (sys[10])
+    BATTLE 1, 250, 2, 3
+    GOTO -> .end
+.cancel:
+    ACTRET (sys[10])
+.end:
+    EVENT_UNLOCK
+    RETURN

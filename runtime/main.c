@@ -48,6 +48,7 @@ void battle_init(void); /* battle.c, R0 */
 void savext_init(void); /* savext.c, X2 */
 void savenow_init(void); /* savenow.c, M7a */
 void actions_init(void); /* actions.c, M7b */
+#include "companion.h" /* companion.c, L12i-1 */
 int gx_replay(CpuState* s, const char* base);
 int gx_replay_pair(CpuState* s, const char* a, const char* b); /* H10: A, B and B.mid.png */
 void gxr_enable(int on);
@@ -997,6 +998,7 @@ void poke_at_frame(CpuState* s, unsigned frame)
     /* The mods after the pokes and the peeks before both, so a peek reads
      * what the game wrote and a mod has the last word (PLAN M1). */
     mod_frame(s, frame);
+    companion_update(s ? s->mem : NULL);
     if (!g_uncap_read) uncap_parse();
     if (g_frametime_from && frame >= g_frametime_from) {
         static int started;
@@ -1393,6 +1395,7 @@ int main(int argc, char** argv)
         savext_init(); /* X2: SOA_SAVE_LOG and the save's report (runtime/savext.c) */
         savenow_init(); /* M7a: SOA_SAVE_NOW and the menu's save now (runtime/savenow.c) */
         actions_init(); /* M7b: SOA_ACTION and the menu's Debug page (runtime/actions.c) */
+        companion_init(); /* L12i-1: dual-screen companion snapshot & command queue */
         size_t n;
         char seed[16];
         const char* rumble = getenv("SOA_RUMBLE");

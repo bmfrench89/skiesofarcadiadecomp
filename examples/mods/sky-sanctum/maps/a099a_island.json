@@ -1,0 +1,15 @@
+{
+  "kind": "mld_delta",
+  "operations": [
+    {
+      "op": "add",
+      "id": 4099,
+      "name": "fldName",
+      "position": [750.0, 0.0, 2650.0],
+      "rotation": [0.0, 0.0, 0.0],
+      "scale": [30.0, 30.0, 30.0],
+      "params": [4294967295, 0, 0, 0, 0, 0, 0, 0],
+      "hit_volume": "box"
+    }
+  ]
+}

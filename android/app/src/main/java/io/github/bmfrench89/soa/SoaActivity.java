@@ -9,6 +9,7 @@ import android.content.pm.ApplicationInfo;
 import android.content.pm.ShortcutInfo;
 import android.content.pm.ShortcutManager;
 import android.database.Cursor;
+import android.hardware.display.DisplayManager;
 import android.net.Uri;
 import android.os.Bundle;
 import android.os.CancellationSignal;
@@ -19,6 +20,7 @@ import android.os.ParcelFileDescriptor;
 import android.provider.DocumentsContract;
 import android.provider.OpenableColumns;
 import android.util.Log;
+import android.view.Display;
 import android.view.KeyEvent;
 import android.view.View;
 import android.view.WindowManager;
@@ -36,6 +38,7 @@ import java.io.FileInputStream;
 import java.io.FileNotFoundException;
 import java.io.FileOutputStream;
 import java.io.IOException;
+import java.nio.ByteBuffer;
 import java.nio.charset.StandardCharsets;
 import java.util.ArrayDeque;
 import java.util.Collections;
@@ -95,6 +98,30 @@ public class SoaActivity extends SDLActivity {
     /** Set first thing in onDestroy: runtime/android.c reads it after every call. */
     private volatile boolean destroyed;
     private volatile String lastError = "";
+
+    private DisplayManager displayManager;
+    private SoaCompanionPresentation companion;
+    private final Handler uiHandler = new Handler(Looper.getMainLooper());
+    private final DisplayManager.DisplayListener displayListener = new DisplayManager.DisplayListener() {
+        @Override
+        public void onDisplayAdded(int displayId) {
+            syncCompanionDisplay();
+        }
+
+        @Override
+        public void onDisplayRemoved(int displayId) {
+            syncCompanionDisplay();
+        }
+
+        @Override
+        public void onDisplayChanged(int displayId) {
+            syncCompanionDisplay();
+        }
+    };
+
+    public static native boolean nativeReadCompanionSnapshot(ByteBuffer buf);
+
+    public static native boolean nativeCompanionCommand(int cmd, int arg);
 
     /** The pick extra's files, answered in order (check runs). */
     private final ArrayDeque<String> queue = new ArrayDeque<>();
@@ -175,7 +202,119 @@ public class SoaActivity extends SDLActivity {
         if (intent.getBooleanExtra(REIMPORT, false)) {
             nativeSetenv("SOA_REIMPORT", "1");
         }
+        displayManager = getSystemService(DisplayManager.class);
         publishShortcut();
+    }
+
+    @Override
+    protected void onResume() {
+        super.onResume();
+        if (mBrokenLibraries) {
+            return;
+        }
+        if (displayManager != null) {
+            displayManager.registerDisplayListener(displayListener, uiHandler);
+            syncCompanionDisplay();
+        }
+    }
+
+    @Override
+    protected void onPause() {
+        if (displayManager != null) {
+            displayManager.unregisterDisplayListener(displayListener);
+        }
+        dismissCompanion();
+        super.onPause();
+    }
+
+    private static boolean isInternalDisplay(Display d) {
+        if ("Screen-2".equals(d.getName())) {
+            return true;
+        }
+        try {
+            Object t = Display.class.getMethod("getType").invoke(d);
+            if (t instanceof Integer) {
+                return ((Integer) t) == 1; // Display.TYPE_INTERNAL
+            }
+        } catch (ReflectiveOperationException ignored) {
+        }
+        return false;
+    }
+
+    private Display findCompanionDisplay() {
+        if (displayManager == null || destroyed || isFinishing()) {
+            return null;
+        }
+        Display[] displays = displayManager.getDisplays(DisplayManager.DISPLAY_CATEGORY_PRESENTATION);
+        Display fallback = null;
+        for (Display d : displays) {
+            if (d == null || d.getDisplayId() == Display.DEFAULT_DISPLAY) {
+                continue;
+            }
+            if (d.getState() != Display.STATE_ON || !isInternalDisplay(d)) {
+                continue;
+            }
+            if ("Screen-2".equals(d.getName())) {
+                return d;
+            }
+            if (fallback == null) {
+                fallback = d;
+            }
+        }
+        return fallback;
+    }
+
+    private void syncCompanionDisplay() {
+        if (mBrokenLibraries || destroyed || isFinishing()) {
+            dismissCompanion();
+            return;
+        }
+        Display target = findCompanionDisplay();
+        if (target == null) {
+            dismissCompanion();
+            return;
+        }
+        if (companion != null) {
+            Display current = companion.getDisplay();
+            if (current != null && current.getDisplayId() == target.getDisplayId()) {
+                companion.setActive(true);
+                return;
+            }
+            dismissCompanion();
+        }
+        try {
+            SoaCompanionPresentation p = new SoaCompanionPresentation(this, target);
+            p.setOnDismissListener(dialog -> {
+                if (companion == p) {
+                    companion = null;
+                }
+            });
+            p.show();
+            p.setActive(true);
+            companion = p;
+            Display.Mode mode = target.getMode();
+            Log.i(TAG, "[companion] attached to display " + target.getDisplayId() + " \""
+                    + target.getName() + "\" (" + mode.getPhysicalWidth() + "x" + mode.getPhysicalHeight() + ")");
+        } catch (RuntimeException e) {
+            Log.w(TAG, "[companion] could not attach to display " + target.getDisplayId() + ": " + e);
+            companion = null;
+        }
+    }
+
+    private void dismissCompanion() {
+        SoaCompanionPresentation p = companion;
+        companion = null;
+        if (p != null) {
+            try {
+                p.setActive(false);
+                if (p.isShowing()) {
+                    p.dismiss();
+                }
+                Log.i(TAG, "[companion] detached");
+            } catch (RuntimeException e) {
+                Log.w(TAG, "[companion] dismiss failed: " + e);
+            }
+        }
     }
 
     /**
@@ -241,6 +380,13 @@ public class SoaActivity extends SDLActivity {
         // thread and then tears down what a window would need: every waiter is
         // woken now, and runtime/android.c ends the run inside that second.
         destroyed = true;
+        if (displayManager != null) {
+            try {
+                displayManager.unregisterDisplayListener(displayListener);
+            } catch (RuntimeException ignored) {
+            }
+        }
+        dismissCompanion();
         synchronized (pickLock) {
             pickLock.notifyAll();
         }

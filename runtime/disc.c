@@ -1115,6 +1115,13 @@ const uint8_t* disc_fst(size_t* n)
     return g_open ? g_fst : NULL;
 }
 
+int disc_has_file(const char* path)
+{
+    size_t n = 0;
+    const uint8_t* fst = disc_fst(&n);
+    return fst ? disc_fst_has_file(fst, n, path) : 0;
+}
+
 int disc_check_store(const char* where)
 {
     char why[1024], names[600];

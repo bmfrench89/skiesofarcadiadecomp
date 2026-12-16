@@ -70,6 +70,8 @@ def test_the_apk_runtime_exports_the_seam_the_no_decomp_bindings_and_sdl_main(tm
         *(f"fn_{a:08X}" for a in runtime_bound),
         "soa_run",
         "SDL_main",
+        "Java_io_github_bmfrench89_soa_SoaActivity_nativeReadCompanionSnapshot",
+        "Java_io_github_bmfrench89_soa_SoaActivity_nativeCompanionCommand",
     }
     assert decomp and not names & {f"fn_{a:08X}" for a in decomp}
     assert "fn_80241DA0" in names  # __AI_SRC_INIT: the runtime's in every build

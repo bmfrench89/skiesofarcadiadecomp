@@ -125,6 +125,7 @@ def compile_backend(
 # empty without it, window.c's stubs must leave the names to them, and
 # audio_out.c and main.c take another branch.
 SDL_FILES = ("window_sdl.c", "audio_sdl.c", "window.c", "audio_out.c", "main.c", "android.c")
+SDL_GXV_FILES = ("gxv.c", "window_sdl.c")
 
 
 def compile_sdl(
@@ -147,6 +148,43 @@ def compile_sdl(
             f"/I{RUNTIME}",
             *(str(RUNTIME / f) for f in SDL_FILES),
             f"/Fo{out / 'sdl'}/",
+        ],
+        ROOT,
+        prof,
+    )
+    return proc.returncode == 0, (proc.stdout or "") + (proc.stderr or "")
+
+
+def compile_backend_sdl(
+    out: Path,
+    prof: toolchain.Profile,
+    include: Path | None = None,
+    headers: Path = shaders.HEADERS,
+) -> tuple[bool | None, str]:
+    """gxv.c and window_sdl.c with SOA_GXV=1 and SOA_SDL=1 against Vulkan-Headers,
+    SPIR-V stubs, and SDL3's headers (L12f), into out/gxv-sdl."""
+    include = include or fetch_sdl.headers(ROOT / "vendor")
+    if (
+        not (headers / "vulkan" / "vulkan_core.h").exists()
+        or not (include / "SDL3" / "SDL.h").exists()
+    ):
+        return None, ""
+    stubs = out / "gxv-spirv-stubs"
+    shaders.stub(stubs)
+    (out / "gxv-sdl").mkdir(parents=True, exist_ok=True)
+    proc = toolchain.cc(
+        [
+            *prof.cflags,
+            *prof.strict,
+            "/c",
+            "/DSOA_GXV=1",
+            "/DSOA_SDL=1",
+            f"/I{stubs}",
+            f"/I{headers}",
+            f"/I{include}",
+            f"/I{RUNTIME}",
+            *(str(RUNTIME / f) for f in SDL_GXV_FILES),
+            f"/Fo{out / 'gxv-sdl'}/",
         ],
         ROOT,
         prof,
@@ -249,6 +287,23 @@ def main() -> int:
                     print(f"      {line}")
             sdl_ok = compiled
             sdl_note = "compiled with SOA_SDL too" if compiled else "FAILED with SOA_SDL"
+            gxv_sdl_compiled, gxv_sdl_text = compile_backend_sdl(args.out, prof)
+            if gxv_sdl_compiled is None:
+                print(
+                    f"---- {', '.join(SDL_GXV_FILES)} with SOA_GXV=1 SOA_SDL=1: no Vulkan or SDL3 headers"
+                )
+                if args.require_gxv:
+                    backend_ok = False
+            else:
+                print(
+                    f"{'ok  ' if gxv_sdl_compiled else 'FAIL'} {', '.join(SDL_GXV_FILES)} with SOA_GXV=1 SOA_SDL=1"
+                )
+                for line in gxv_sdl_text.splitlines():
+                    if line.strip() and line.strip() not in SDL_GXV_FILES:
+                        print(f"      {line}")
+                if not gxv_sdl_compiled:
+                    backend_ok = False
+                    gxv_note = "FAILED with SOA_SDL"
     elif args.require_sdl:
         sdl_ok = False
 

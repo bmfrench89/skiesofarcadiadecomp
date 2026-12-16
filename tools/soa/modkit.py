@@ -85,10 +85,15 @@ void mmio_write32(CpuState* s, uint32_t e, uint32_t v) { (void)s; (void)e; (void
 uint16_t mmio_read16(CpuState* s, uint32_t e) { (void)s; (void)e; return 0; }
 void mmio_write16(CpuState* s, uint32_t e, uint16_t v) { (void)s; (void)e; (void)v; }
 
-/* tick.c's other ends: the frame count and the report hook. */
+/* tick.c's other ends: the frame count, the report hook, and the FST. */
 static unsigned g_frames;
 unsigned gx_frame_count(void) { return g_frames; }
 void hle_on_report(void (*fn)(void)) { (void)fn; }
+const uint8_t* disc_fst(size_t* n)
+{
+    if (n) *n = 0;
+    return NULL;
+}
 static void (*g_pad)(unsigned, void*);
 void si_set_pad_filter(void (*fn)(unsigned, void*)) { g_pad = fn; }
 static void (*g_proj)(float p[6], int o);
@@ -443,6 +448,7 @@ def driver_sources(out: Path) -> list[Path]:
         RUNTIME / "savext.c",  # X2, its sites left out (SOA_FAKE_GUEST)
         RUNTIME / "savenow.c",  # M7a, which savext.c calls
         RUNTIME / "actions.c",  # M7b
+        RUNTIME / "vfst.c",  # actions.c FST warp lookup helpers
         RUNTIME / "overlay.c",  # M20, which mod.c draws through
         *toolchain.runtime_support_sources(),  # plat.c (portability L9)
         out / "driver.c",

@@ -12,5 +12,7 @@
     public boolean status(java.lang.String, int);
     public java.lang.String lastError();
     public int messageboxShowMessageBox(int, java.lang.String, java.lang.String, int[], int[], java.lang.String[], int[]);
+    public static boolean nativeReadCompanionSnapshot(java.nio.ByteBuffer);
+    public static boolean nativeCompanionCommand(int, int);
     boolean destroyed;
 }

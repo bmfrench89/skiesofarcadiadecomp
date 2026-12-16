@@ -23,6 +23,10 @@
 #define VK_NO_PROTOTYPES
 #include "plat.h"
 #include <vulkan/vulkan_core.h>
+#ifdef SOA_SDL
+#include <SDL3/SDL.h>
+#include <SDL3/SDL_vulkan.h>
+#endif
 #include <stdarg.h>
 #include <stdlib.h>
 #include <string.h>
@@ -143,6 +147,9 @@ typedef struct {
 } Arena;
 
 static void* g_lib;
+#ifdef SOA_SDL
+static int g_sdl_loader;
+#endif
 static VkInstance g_inst;
 static VkPhysicalDevice g_phys;
 static VkDevice g_dev;
@@ -414,15 +421,43 @@ static int load_loader(char* why, size_t cap)
 #endif
     const char* forced = getenv("SOA_GPU_LOADER");
     char err[512];
-    g_lib = plat_dl_open(forced ? forced : path, err, sizeof err);
+#ifdef SOA_SDL
+    g_sdl_loader = 0;
+    if (SDL_WasInit(SDL_INIT_VIDEO)) {
+        const char* want = forced && *forced ? forced : NULL;
+        if (!SDL_Vulkan_LoadLibrary(want)) {
+            snprintf(why, cap, "no Vulkan loader: %s", SDL_GetError());
+            return 0;
+        }
+        vkGetInstanceProcAddr = (PFN_vkGetInstanceProcAddr)SDL_Vulkan_GetVkGetInstanceProcAddr();
+        if (!vkGetInstanceProcAddr) {
+            SDL_Vulkan_UnloadLibrary();
+            snprintf(why, cap, "the Vulkan loader has no vkGetInstanceProcAddr");
+            return 0;
+        }
+        g_sdl_loader = 1;
+#define GXV_LOAD_GLOBAL(name) name = (PFN_##name)vkGetInstanceProcAddr(NULL, #name);
+        GXV_GLOBAL(GXV_LOAD_GLOBAL)
+#undef GXV_LOAD_GLOBAL
+        if (!vkCreateInstance) {
+            SDL_Vulkan_UnloadLibrary();
+            g_sdl_loader = 0;
+            snprintf(why, cap, "the Vulkan loader has no vkCreateInstance");
+            return 0;
+        }
+        return 1;
+    }
+#endif
+    g_lib = plat_dl_open(forced && *forced ? forced : path, err, sizeof err);
 #ifndef _WIN32
-    if (!g_lib && !forced) g_lib = plat_dl_open("libvulkan.so", err, sizeof err);
+    if (!g_lib && !(forced && *forced)) g_lib = plat_dl_open("libvulkan.so", err, sizeof err);
 #endif
     if (!g_lib) { snprintf(why, cap, "no Vulkan loader: %s", err); return 0; }
     *(void**)&vkGetInstanceProcAddr = plat_dl_sym(g_lib, "vkGetInstanceProcAddr");
     if (!vkGetInstanceProcAddr) { snprintf(why, cap, "the Vulkan loader has no vkGetInstanceProcAddr"); return 0; }
 #define GXV_LOAD_GLOBAL(name) name = (PFN_##name)vkGetInstanceProcAddr(NULL, #name);
     GXV_GLOBAL(GXV_LOAD_GLOBAL)
+#undef GXV_LOAD_GLOBAL
     if (!vkCreateInstance) { snprintf(why, cap, "the Vulkan loader has no vkCreateInstance"); return 0; }
     return 1;
 }
@@ -3299,16 +3334,23 @@ static int make_device(char* why, size_t cap)
         /* VK_EXT_pipeline_creation_feedback, where the device has it: only
          * for the report's count of pipelines the disk cache had (V7). */
         static const char* names[6];
-        static VkPhysicalDevicePresentId2FeaturesKHR pidf = {VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PRESENT_ID_2_FEATURES_KHR};
-        static VkPhysicalDevicePresentWait2FeaturesKHR pwf = {VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PRESENT_WAIT_2_FEATURES_KHR};
-        static VkPhysicalDeviceFragmentShaderInterlockFeaturesEXT ilf = {
-            VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FRAGMENT_SHADER_INTERLOCK_FEATURES_EXT};
-        static VkPhysicalDeviceExtendedDynamicStateFeaturesEXT edf = {
-            VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_EXTENDED_DYNAMIC_STATE_FEATURES_EXT};
+        static VkPhysicalDevicePresentId2FeaturesKHR pidf;
+        static VkPhysicalDevicePresentWait2FeaturesKHR pwf;
+        static VkPhysicalDeviceFragmentShaderInterlockFeaturesEXT ilf;
+        static VkPhysicalDeviceExtendedDynamicStateFeaturesEXT edf;
         const char* eds_off = getenv("SOA_GPU_EDS");
         uint32_t n = 0, i, k = 0;
         int has_swapchain = 0, has_il = 0, has_eds = 0, has_pid2 = 0, has_pw2 = 0;
         VkExtensionProperties* props;
+        memset(&pidf, 0, sizeof pidf);
+        pidf.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PRESENT_ID_2_FEATURES_KHR;
+        memset(&pwf, 0, sizeof pwf);
+        pwf.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PRESENT_WAIT_2_FEATURES_KHR;
+        memset(&ilf, 0, sizeof ilf);
+        ilf.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FRAGMENT_SHADER_INTERLOCK_FEATURES_EXT;
+        memset(&edf, 0, sizeof edf);
+        edf.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_EXTENDED_DYNAMIC_STATE_FEATURES_EXT;
+        g_feedback = g_has_interlock = g_eds = g_dev_swapchain = g_dev_wait2 = 0;
         if (vkEnumerateDeviceExtensionProperties(g_phys, NULL, &n, NULL) == VK_SUCCESS && n &&
             (props = (VkExtensionProperties*)malloc(sizeof *props * n)) != NULL) {
             if (vkEnumerateDeviceExtensionProperties(g_phys, NULL, &n, props) == VK_SUCCESS)
@@ -3342,18 +3384,26 @@ static int make_device(char* why, size_t cap)
             }
         }
         if (!g_has_interlock) feat.fragmentStoresAndAtomics = VK_FALSE;
-        /* Dynamic state (V7), where the device has it; not under core. */
-        if (has_eds && g_core != 1 && !(eds_off && !strcmp(eds_off, "0"))) {
-            PFN_vkGetPhysicalDeviceFeatures2 feat2 =
-                (PFN_vkGetPhysicalDeviceFeatures2)vkGetInstanceProcAddr(g_inst, "vkGetPhysicalDeviceFeatures2");
-            VkPhysicalDeviceFeatures2 f2 = {VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2};
-            f2.pNext = &edf;
-            if (feat2) feat2(g_phys, &f2);
-            if (edf.extendedDynamicState) {
-                edf.pNext = (void*)di.pNext;
-                di.pNext = &edf;
-                names[k++] = VK_EXT_EXTENDED_DYNAMIC_STATE_EXTENSION_NAME;
-                g_eds = 1;
+        /* Dynamic state (V7), where the device has it; not under core. Qualcomm's
+         * Adreno Android driver (vendor 0x5143) leaves stale depth/cull state across
+         * draws with VK_EXT_extended_dynamic_state (failing capture 12000's shadow
+         * disc), so keep dynamic state off on 0x5143 unless SOA_GPU_EDS=1 asks for it. */
+        {
+            int eds_want = eds_off && !strcmp(eds_off, "0") ? 0
+                         : eds_off && !strcmp(eds_off, "1") ? 1
+                         : g_props.vendorID != 0x5143u;
+            if (has_eds && g_core != 1 && eds_want) {
+                PFN_vkGetPhysicalDeviceFeatures2 feat2 =
+                    (PFN_vkGetPhysicalDeviceFeatures2)vkGetInstanceProcAddr(g_inst, "vkGetPhysicalDeviceFeatures2");
+                VkPhysicalDeviceFeatures2 f2 = {VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2};
+                f2.pNext = &edf;
+                if (feat2) feat2(g_phys, &f2);
+                if (edf.extendedDynamicState) {
+                    edf.pNext = (void*)di.pNext;
+                    di.pNext = &edf;
+                    names[k++] = VK_EXT_EXTENDED_DYNAMIC_STATE_EXTENSION_NAME;
+                    g_eds = 1;
+                }
             }
         }
         /* The window's swap chain (V8), where the instance has a surface. */
@@ -3685,34 +3735,72 @@ int gxv_init(char* why, size_t cap)
          * needs it, and a run with no window never uses it. And, with the
          * validation layer on, VK_EXT_debug_utils, so its messages reach the
          * log (debug_print). */
-        static const char* names[4];
-        uint32_t n = 0, k, found = 0, m = 0;
-        int has_debug = 0, has_caps2 = 0;
+        static const char* names[16];
+        uint32_t n = 0, k, m = 0;
+        int has_debug = 0, has_caps2 = 0, has_surface = 0;
+#ifdef _WIN32
+        int has_win32 = 0;
+#endif
+#ifdef SOA_SDL
+        int has_android = 0, has_wayland = 0, has_xcb = 0, has_xlib = 0;
+        Uint32 sdl_ext_n = 0;
+        const char* const* sdl_exts = NULL;
+        if (SDL_WasInit(SDL_INIT_VIDEO)) sdl_exts = SDL_Vulkan_GetInstanceExtensions(&sdl_ext_n);
+#endif
         VkExtensionProperties* props;
+        g_inst_surface = 0;
+        g_inst_caps2 = 0;
+        g_debug_utils = 0;
         if (vkEnumerateInstanceExtensionProperties && vkEnumerateInstanceExtensionProperties(NULL, &n, NULL) == VK_SUCCESS &&
             n && (props = (VkExtensionProperties*)malloc(sizeof *props * n)) != NULL) {
             if (vkEnumerateInstanceExtensionProperties(NULL, &n, props) == VK_SUCCESS)
                 for (k = 0; k < n; k++) {
+                    if (!strcmp(props[k].extensionName, VK_KHR_SURFACE_EXTENSION_NAME)) has_surface = 1;
 #ifdef _WIN32
-                    if (!strcmp(props[k].extensionName, VK_KHR_SURFACE_EXTENSION_NAME) ||
-                        !strcmp(props[k].extensionName, "VK_KHR_win32_surface"))
-                        found++;
+                    if (!strcmp(props[k].extensionName, "VK_KHR_win32_surface")) has_win32 = 1;
+#endif
+#ifdef SOA_SDL
+                    if (!strcmp(props[k].extensionName, "VK_KHR_android_surface")) has_android = 1;
+                    if (!strcmp(props[k].extensionName, "VK_KHR_wayland_surface")) has_wayland = 1;
+                    if (!strcmp(props[k].extensionName, "VK_KHR_xcb_surface")) has_xcb = 1;
+                    if (!strcmp(props[k].extensionName, "VK_KHR_xlib_surface")) has_xlib = 1;
 #endif
                     if (!strcmp(props[k].extensionName, VK_EXT_DEBUG_UTILS_EXTENSION_NAME)) has_debug = 1;
                     if (!strcmp(props[k].extensionName, VK_KHR_GET_SURFACE_CAPABILITIES_2_EXTENSION_NAME)) has_caps2 = 1;
                 }
             free(props);
         }
-        if (found == 2) {
+#ifdef SOA_SDL
+        if (sdl_exts && sdl_ext_n) {
+            Uint32 e;
+            for (e = 0; e < sdl_ext_n && m < 12; e++) names[m++] = sdl_exts[e];
+            g_inst_surface = 1;
+        } else if (has_surface && (has_android || has_wayland || has_xcb || has_xlib)) {
+            names[m++] = VK_KHR_SURFACE_EXTENSION_NAME;
+            if (has_android) names[m++] = "VK_KHR_android_surface";
+            if (has_wayland) names[m++] = "VK_KHR_wayland_surface";
+            if (has_xcb) names[m++] = "VK_KHR_xcb_surface";
+            if (has_xlib) names[m++] = "VK_KHR_xlib_surface";
+            g_inst_surface = 1;
+        }
+#elif defined(_WIN32)
+        if (has_surface && has_win32) {
             names[m++] = VK_KHR_SURFACE_EXTENSION_NAME;
             names[m++] = "VK_KHR_win32_surface";
             g_inst_surface = 1;
-            if (has_caps2) { /* H17c-b: what present_wait2 asks of the instance */
-                names[m++] = VK_KHR_GET_SURFACE_CAPABILITIES_2_EXTENSION_NAME;
-                g_inst_caps2 = 1;
-            }
         }
-        if (ii.enabledLayerCount && has_debug) {
+#else
+        (void)has_surface;
+#endif
+        if (g_inst_surface && has_caps2) { /* H17c-b: what present_wait2 asks of the instance */
+            uint32_t j;
+            int dup = 0;
+            for (j = 0; j < m; j++)
+                if (!strcmp(names[j], VK_KHR_GET_SURFACE_CAPABILITIES_2_EXTENSION_NAME)) dup = 1;
+            if (!dup && m < 15) names[m++] = VK_KHR_GET_SURFACE_CAPABILITIES_2_EXTENSION_NAME;
+            g_inst_caps2 = 1;
+        }
+        if (ii.enabledLayerCount && has_debug && m < 16) {
             names[m++] = VK_EXT_DEBUG_UTILS_EXTENSION_NAME;
             g_debug_utils = 1;
         }
@@ -3888,10 +3976,17 @@ void gxv_shutdown(void)
         g_messenger = VK_NULL_HANDLE;
     }
     vkDestroyInstance(g_inst, NULL);
+    g_inst = VK_NULL_HANDLE;
     g_dev = VK_NULL_HANDLE;
+    g_started = 0;
     free(g_tmp);
-    plat_dl_close(g_lib);
+    g_tmp = NULL;
+    if (g_lib) plat_dl_close(g_lib);
     g_lib = NULL;
+#ifdef SOA_SDL
+    if (g_sdl_loader && SDL_WasInit(SDL_INIT_VIDEO)) SDL_Vulkan_UnloadLibrary();
+    g_sdl_loader = 0;
+#endif
 }
 
 /* ---- the presenter (V8) ---------------------------------------------------------
@@ -3920,7 +4015,11 @@ typedef VkResult(VKAPI_PTR* GxvCreateWin32Surface)(VkInstance, const GxvWin32Sur
 static VkBuffer g_chk; /* the check's readback, made at its first use */
 static uint8_t* g_chk_map;
 static PlatLock g_present_lock;
-static int g_present_dead;
+static int g_present_dead, g_pres_opened;
+#ifdef SOA_SDL
+static int g_sdl_pres_loader;
+#endif
+static void *g_pres_inst, *g_pres_win;
 static VkSurfaceKHR g_surface;
 static VkSwapchainKHR g_swap;
 static VkFormat g_swap_format;
@@ -3931,7 +4030,7 @@ static VkImageView g_swap_view[SWAP_MAX];
 static VkFramebuffer g_swap_fb[SWAP_MAX];
 static VkSemaphore g_swap_ready[SWAP_MAX], g_swap_done[SWAP_MAX];
 static unsigned g_swap_k;
-static int g_swap_stale, g_swap_want_w, g_swap_want_h;
+static int g_swap_stale, g_swap_want_w, g_swap_want_h, g_swap_suboptimal_transform;
 static VkRenderPass g_pres_pass, g_pres_check_pass;
 static VkPipeline g_pres_pipe;
 static VkPipelineLayout g_pres_layout;
@@ -4308,34 +4407,157 @@ static void swap_free(void)
     }
 }
 
+static void semaphores_free(void)
+{
+    unsigned i;
+    if (!g_dev || !p_vkDestroySemaphore) return;
+    for (i = 0; i < SWAP_MAX; i++) {
+        if (g_swap_ready[i]) p_vkDestroySemaphore(g_dev, g_swap_ready[i], NULL);
+        if (g_swap_done[i]) p_vkDestroySemaphore(g_dev, g_swap_done[i], NULL);
+        g_swap_ready[i] = VK_NULL_HANDLE;
+        g_swap_done[i] = VK_NULL_HANDLE;
+    }
+}
+
+static int semaphores_make(void)
+{
+    VkSemaphoreCreateInfo sm = {VK_STRUCTURE_TYPE_SEMAPHORE_CREATE_INFO};
+    unsigned i;
+    semaphores_free();
+    for (i = 0; i < SWAP_MAX; i++) {
+        if (p_vkCreateSemaphore(g_dev, &sm, NULL, &g_swap_ready[i]) != VK_SUCCESS ||
+            p_vkCreateSemaphore(g_dev, &sm, NULL, &g_swap_done[i]) != VK_SUCCESS) {
+            semaphores_free();
+            return 0;
+        }
+    }
+    return 1;
+}
+
+static void swap_destroy(void)
+{
+    swap_free();
+    if (g_swap && p_vkDestroySwapchainKHR) p_vkDestroySwapchainKHR(g_dev, g_swap, NULL);
+    g_swap = VK_NULL_HANDLE;
+    g_swap_n = 0;
+    g_swap_k = 0;
+}
+
+static void queue_idle(void);
+
+static void surface_destroy(void)
+{
+    if (!g_dev) return;
+    queue_idle();
+    swap_destroy();
+    semaphores_free();
+    if (g_surface && p_vkDestroySurfaceKHR) p_vkDestroySurfaceKHR(g_inst, g_surface, NULL);
+    g_surface = VK_NULL_HANDLE;
+    g_swap_stale = 1;
+}
+
+/* Android SurfaceFlinger often offers INHERIT alone, while desktops offer
+ * OPAQUE: take OPAQUE where present, then INHERIT, then any bit offered. */
+static VkCompositeAlphaFlagBitsKHR pick_composite_alpha(VkCompositeAlphaFlagsKHR supported)
+{
+    static const VkCompositeAlphaFlagBitsKHR pref[] = {
+        VK_COMPOSITE_ALPHA_OPAQUE_BIT_KHR,
+        VK_COMPOSITE_ALPHA_INHERIT_BIT_KHR,
+        VK_COMPOSITE_ALPHA_PRE_MULTIPLIED_BIT_KHR,
+        VK_COMPOSITE_ALPHA_POST_MULTIPLIED_BIT_KHR,
+    };
+    unsigned i;
+    for (i = 0; i < sizeof pref / sizeof pref[0]; i++)
+        if (supported & pref[i]) return pref[i];
+    if (supported) return (VkCompositeAlphaFlagBitsKHR)(supported & (~supported + 1u));
+    return VK_COMPOSITE_ALPHA_OPAQUE_BIT_KHR;
+}
+
 /* The swap chain for the window's client, w x h, FIFO (every device has it),
  * an 8-bit UNORM format so each byte arrives as it was drawn. A swap chain
- * that exists is passed as the old one and freed after. */
+ * that exists is passed as the old one and freed after. Returns 1 on success,
+ * 0 on failure or a minimised window, -2 when the surface was lost. */
 static int swap_make(int w, int h)
 {
+    static int logged_caps;
     VkSurfaceCapabilitiesKHR caps;
     VkSurfaceFormatKHR fmts[64];
     uint32_t nf = 64, i, want;
     VkSwapchainCreateInfoKHR ci = {VK_STRUCTURE_TYPE_SWAPCHAIN_CREATE_INFO_KHR};
     VkSwapchainKHR old = g_swap, made = VK_NULL_HANDLE;
+    VkExtent2D prev_ext = g_swap_ext;
     VkFormat fmt = VK_FORMAT_UNDEFINED;
-    if (p_vkGetPhysicalDeviceSurfaceCapabilitiesKHR(g_phys, g_surface, &caps) != VK_SUCCESS) return 0;
-    if (p_vkGetPhysicalDeviceSurfaceFormatsKHR(g_phys, g_surface, &nf, fmts) < 0 || !nf) return 0;
+    VkColorSpaceKHR cs = VK_COLOR_SPACE_SRGB_NONLINEAR_KHR;
+    VkResult r;
+    if (!g_surface) return -2;
+    r = p_vkGetPhysicalDeviceSurfaceCapabilitiesKHR(g_phys, g_surface, &caps);
+    if (r == VK_ERROR_SURFACE_LOST_KHR) return -2;
+    if (r != VK_SUCCESS) return 0;
+    r = p_vkGetPhysicalDeviceSurfaceFormatsKHR(g_phys, g_surface, &nf, fmts);
+    if (r == VK_ERROR_SURFACE_LOST_KHR) return -2;
+    if (r < 0 || !nf) return 0;
+    if (g_swap_format) {
+        for (i = 0; i < nf && fmt == VK_FORMAT_UNDEFINED; i++)
+            if (fmts[i].format == g_swap_format && fmts[i].colorSpace == VK_COLOR_SPACE_SRGB_NONLINEAR_KHR) {
+                fmt = fmts[i].format;
+                cs = fmts[i].colorSpace;
+            }
+        for (i = 0; i < nf && fmt == VK_FORMAT_UNDEFINED; i++)
+            if (fmts[i].format == g_swap_format) {
+                fmt = fmts[i].format;
+                cs = fmts[i].colorSpace;
+            }
+    }
     for (i = 0; i < nf && fmt == VK_FORMAT_UNDEFINED; i++)
-        if (fmts[i].format == VK_FORMAT_B8G8R8A8_UNORM) fmt = fmts[i].format;
+        if (fmts[i].format == VK_FORMAT_B8G8R8A8_UNORM && fmts[i].colorSpace == VK_COLOR_SPACE_SRGB_NONLINEAR_KHR) {
+            fmt = fmts[i].format;
+            cs = fmts[i].colorSpace;
+        }
     for (i = 0; i < nf && fmt == VK_FORMAT_UNDEFINED; i++)
-        if (fmts[i].format == VK_FORMAT_R8G8B8A8_UNORM) fmt = fmts[i].format;
+        if (fmts[i].format == VK_FORMAT_R8G8B8A8_UNORM && fmts[i].colorSpace == VK_COLOR_SPACE_SRGB_NONLINEAR_KHR) {
+            fmt = fmts[i].format;
+            cs = fmts[i].colorSpace;
+        }
+    for (i = 0; i < nf && fmt == VK_FORMAT_UNDEFINED; i++)
+        if (fmts[i].format == VK_FORMAT_B8G8R8A8_UNORM) {
+            fmt = fmts[i].format;
+            cs = fmts[i].colorSpace;
+        }
+    for (i = 0; i < nf && fmt == VK_FORMAT_UNDEFINED; i++)
+        if (fmts[i].format == VK_FORMAT_R8G8B8A8_UNORM) {
+            fmt = fmts[i].format;
+            cs = fmts[i].colorSpace;
+        }
     if (fmt == VK_FORMAT_UNDEFINED) {
         say("the window's surface offers no 8-bit UNORM format");
         return 0;
     }
     if (g_swap_format && fmt != g_swap_format) return 0; /* the pipeline was made for the first */
     g_swap_format = fmt;
-    if (caps.currentExtent.width != 0xFFFFFFFFu) {
+    /* Where the driver reports a rotated currentTransform (e.g. a portrait
+     * handheld panel rotated to landscape) and supports IDENTITY, present with
+     * IDENTITY at the window's pixel dimensions so SurfaceFlinger/Wsi keeps the
+     * image upright rather than sideways or squashed. */
+    if (caps.currentTransform == VK_SURFACE_TRANSFORM_IDENTITY_BIT_KHR && caps.currentExtent.width != 0xFFFFFFFFu) {
         g_swap_ext = caps.currentExtent;
+        ci.preTransform = caps.currentTransform;
+    } else if (w > 0 && h > 0 && (caps.supportedTransforms & VK_SURFACE_TRANSFORM_IDENTITY_BIT_KHR)) {
+        uint32_t uw = (uint32_t)w, uh = (uint32_t)h;
+        if (uw < caps.minImageExtent.width) uw = caps.minImageExtent.width;
+        if (uw > caps.maxImageExtent.width) uw = caps.maxImageExtent.width;
+        if (uh < caps.minImageExtent.height) uh = caps.minImageExtent.height;
+        if (uh > caps.maxImageExtent.height) uh = caps.maxImageExtent.height;
+        g_swap_ext.width = uw;
+        g_swap_ext.height = uh;
+        ci.preTransform = VK_SURFACE_TRANSFORM_IDENTITY_BIT_KHR;
     } else {
-        g_swap_ext.width = (uint32_t)w;
-        g_swap_ext.height = (uint32_t)h;
+        ci.preTransform = caps.currentTransform;
+        if (caps.currentExtent.width != 0xFFFFFFFFu) {
+            g_swap_ext = caps.currentExtent;
+        } else {
+            g_swap_ext.width = (uint32_t)w;
+            g_swap_ext.height = (uint32_t)h;
+        }
     }
     if (!g_swap_ext.width || !g_swap_ext.height) return 0; /* minimised */
     want = caps.minImageCount + 1 < 3 ? 3 : caps.minImageCount + 1;
@@ -4344,13 +4566,12 @@ static int swap_make(int w, int h)
     ci.surface = g_surface;
     ci.minImageCount = want;
     ci.imageFormat = fmt;
-    ci.imageColorSpace = VK_COLOR_SPACE_SRGB_NONLINEAR_KHR;
+    ci.imageColorSpace = cs;
     ci.imageExtent = g_swap_ext;
     ci.imageArrayLayers = 1;
     ci.imageUsage = VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT;
     ci.imageSharingMode = VK_SHARING_MODE_EXCLUSIVE;
-    ci.preTransform = caps.currentTransform;
-    ci.compositeAlpha = VK_COMPOSITE_ALPHA_OPAQUE_BIT_KHR;
+    ci.compositeAlpha = pick_composite_alpha(caps.supportedCompositeAlpha);
     ci.presentMode = VK_PRESENT_MODE_FIFO_KHR;
     ci.clipped = VK_TRUE;
     ci.oldSwapchain = old;
@@ -4372,14 +4593,53 @@ static int swap_make(int w, int h)
         }
     }
     g_present_id = 0; /* ids rise from 1 within each swap chain */
-    if (p_vkCreateSwapchainKHR(g_dev, &ci, NULL, &made) != VK_SUCCESS) return 0;
+    r = p_vkCreateSwapchainKHR(g_dev, &ci, NULL, &made);
+    if (r != VK_SUCCESS && r != VK_ERROR_SURFACE_LOST_KHR && ci.preTransform != caps.currentTransform) {
+        /* Fallback if the WSI refuses IDENTITY against a rotated surface */
+        ci.preTransform = caps.currentTransform;
+        if (caps.currentExtent.width != 0xFFFFFFFFu && caps.currentExtent.width > 0 && caps.currentExtent.height > 0)
+            g_swap_ext = caps.currentExtent;
+        ci.imageExtent = g_swap_ext;
+        r = p_vkCreateSwapchainKHR(g_dev, &ci, NULL, &made);
+    }
+    if (r == VK_ERROR_SURFACE_LOST_KHR) return -2;
+    if (r != VK_SUCCESS) {
+        say("vkCreateSwapchainKHR failed: VkResult %d (want %dx%d, chosen %ux%u, currentExtent %ux%u, maxExtent %ux%u, "
+            "curTransform %#x, preTransform %#x, compositeAlpha %#x/%#x, format %d)",
+            (int)r, w, h, g_swap_ext.width, g_swap_ext.height, caps.currentExtent.width, caps.currentExtent.height,
+            caps.maxImageExtent.width, caps.maxImageExtent.height, (unsigned)caps.currentTransform,
+            (unsigned)ci.preTransform, (unsigned)ci.compositeAlpha, (unsigned)caps.supportedCompositeAlpha, (int)fmt);
+        return 0;
+    }
+    if (!logged_caps++)
+        say("surface caps: client %dx%d, extent %ux%u (current %ux%u, max %ux%u), preTransform %#x (current %#x, supported %#x), "
+            "compositeAlpha %#x (supported %#x), format %d",
+            w, h, g_swap_ext.width, g_swap_ext.height, caps.currentExtent.width, caps.currentExtent.height,
+            caps.maxImageExtent.width, caps.maxImageExtent.height, (unsigned)ci.preTransform, (unsigned)caps.currentTransform,
+            (unsigned)caps.supportedTransforms, (unsigned)ci.compositeAlpha, (unsigned)caps.supportedCompositeAlpha,
+            (int)fmt);
+    else if (old && (g_swap_ext.width != prev_ext.width || g_swap_ext.height != prev_ext.height))
+        say("swap chain resized: %ux%u -> %ux%u", prev_ext.width, prev_ext.height, g_swap_ext.width, g_swap_ext.height);
+    /* On Android SurfaceFlinger, using preTransform = IDENTITY when currentTransform is rotated
+     * intentionally delegates rotation to the compositor and yields VK_SUBOPTIMAL_KHR every present;
+     * remaking the swap chain then would rebuild it on every frame. */
+    g_swap_suboptimal_transform = (ci.preTransform != caps.currentTransform);
     swap_free();
     if (old) p_vkDestroySwapchainKHR(g_dev, old, NULL);
     g_swap = made;
     g_swap_n = SWAP_MAX;
-    if (p_vkGetSwapchainImagesKHR(g_dev, g_swap, &g_swap_n, g_swap_img) < 0) return 0;
-    if (!g_pres_pass && !(g_pres_pass = present_pass(fmt, VK_IMAGE_LAYOUT_PRESENT_SRC_KHR))) return 0;
-    if (!present_pipeline(g_pres_pass)) return 0;
+    if (p_vkGetSwapchainImagesKHR(g_dev, g_swap, &g_swap_n, g_swap_img) < 0) {
+        swap_destroy();
+        return 0;
+    }
+    if (!g_pres_pass && !(g_pres_pass = present_pass(fmt, VK_IMAGE_LAYOUT_PRESENT_SRC_KHR))) {
+        swap_destroy();
+        return 0;
+    }
+    if (!present_pipeline(g_pres_pass)) {
+        swap_destroy();
+        return 0;
+    }
     for (i = 0; i < g_swap_n; i++) {
         VkImageViewCreateInfo vi = {VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO};
         VkFramebufferCreateInfo fi = {VK_STRUCTURE_TYPE_FRAMEBUFFER_CREATE_INFO};
@@ -4389,15 +4649,22 @@ static int swap_make(int w, int h)
         vi.subresourceRange.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT;
         vi.subresourceRange.levelCount = 1;
         vi.subresourceRange.layerCount = 1;
-        if (vkCreateImageView(g_dev, &vi, NULL, &g_swap_view[i]) != VK_SUCCESS) return 0;
+        if (vkCreateImageView(g_dev, &vi, NULL, &g_swap_view[i]) != VK_SUCCESS) {
+            swap_destroy();
+            return 0;
+        }
         fi.renderPass = g_pres_pass;
         fi.attachmentCount = 1;
         fi.pAttachments = &g_swap_view[i];
         fi.width = g_swap_ext.width;
         fi.height = g_swap_ext.height;
         fi.layers = 1;
-        if (vkCreateFramebuffer(g_dev, &fi, NULL, &g_swap_fb[i]) != VK_SUCCESS) return 0;
+        if (vkCreateFramebuffer(g_dev, &fi, NULL, &g_swap_fb[i]) != VK_SUCCESS) {
+            swap_destroy();
+            return 0;
+        }
     }
+    g_swap_k = 0;
     g_n_swap_made++;
     g_swap_stale = 0;
     return 1;
@@ -4412,19 +4679,76 @@ static void queue_idle(void)
     plat_unlock(&g_queue_lock);
 }
 
+static int present_create_surface(int* w, int* h, char* why, size_t cap)
+{
+    VkBool32 ok = VK_FALSE;
+#ifdef SOA_SDL
+    (void)g_pres_inst;
+    if (!g_pres_win) {
+        if (why) snprintf(why, cap, "no SDL window");
+        return 0;
+    }
+    if (!g_sdl_pres_loader) {
+        if (!SDL_Vulkan_LoadLibrary(NULL)) {
+            if (why) snprintf(why, cap, "SDL_Vulkan_LoadLibrary failed: %s", SDL_GetError());
+            return 0;
+        }
+        g_sdl_pres_loader = 1;
+    }
+    if (!SDL_Vulkan_CreateSurface((SDL_Window*)g_pres_win, g_inst, NULL, &g_surface)) {
+        g_surface = VK_NULL_HANDLE;
+        if (why) snprintf(why, cap, "SDL_Vulkan_CreateSurface failed: %s", SDL_GetError());
+        return 0;
+    }
+    if (w && h) {
+        int cw = 0, ch = 0;
+        SDL_GetWindowSizeInPixels((SDL_Window*)g_pres_win, &cw, &ch);
+        if (cw > 0 && ch > 0) {
+            *w = cw;
+            *h = ch;
+        }
+    }
+#else
+    GxvCreateWin32Surface create = (GxvCreateWin32Surface)vkGetInstanceProcAddr(g_inst, "vkCreateWin32SurfaceKHR");
+    GxvWin32SurfaceInfo si;
+    (void)w;
+    (void)h;
+    if (!create) {
+        if (why) snprintf(why, cap, "the Vulkan driver lacks vkCreateWin32SurfaceKHR");
+        return 0;
+    }
+    memset(&si, 0, sizeof si);
+    si.sType = GXV_STYPE_WIN32_SURFACE;
+    si.hinstance = g_pres_inst;
+    si.hwnd = g_pres_win;
+    if (create(g_inst, &si, NULL, &g_surface) != VK_SUCCESS) {
+        g_surface = VK_NULL_HANDLE;
+        if (why) snprintf(why, cap, "vkCreateWin32SurfaceKHR failed");
+        return 0;
+    }
+#endif
+    if (p_vkGetPhysicalDeviceSurfaceSupportKHR(g_phys, g_family, g_surface, &ok) != VK_SUCCESS || !ok) {
+        p_vkDestroySurfaceKHR(g_inst, g_surface, NULL);
+        g_surface = VK_NULL_HANDLE;
+        if (why) snprintf(why, cap, "the queue the GPU draws on cannot present to this window");
+        return 0;
+    }
+    if (!semaphores_make()) {
+        p_vkDestroySurfaceKHR(g_inst, g_surface, NULL);
+        g_surface = VK_NULL_HANDLE;
+        if (why) snprintf(why, cap, "vkCreateSemaphore failed");
+        return 0;
+    }
+    return 1;
+}
+
 int gxv_present_open(void* hinstance, void* native_window, int w, int h, char* why, size_t cap)
 {
-    GxvCreateWin32Surface create;
-    GxvWin32SurfaceInfo si;
-    VkBool32 ok = VK_FALSE;
-    VkSemaphoreCreateInfo sm = {VK_STRUCTURE_TYPE_SEMAPHORE_CREATE_INFO};
-    unsigned i;
     if (!g_started) { snprintf(why, cap, "the GPU is not drawing"); return 0; }
     if (!g_inst_surface || !g_dev_swapchain) {
         snprintf(why, cap, "the Vulkan driver offers no window surface or swap chain");
         return 0;
     }
-    create = (GxvCreateWin32Surface)vkGetInstanceProcAddr(g_inst, "vkCreateWin32SurfaceKHR");
 #define GXV_PRES_I(name) p_##name = (PFN_##name)vkGetInstanceProcAddr(g_inst, #name);
 #define GXV_PRES_D(name) p_##name = (PFN_##name)vkGetDeviceProcAddr(g_dev, #name);
     GXV_PRES_I(vkDestroySurfaceKHR)
@@ -4438,37 +4762,40 @@ int gxv_present_open(void* hinstance, void* native_window, int w, int h, char* w
     GXV_PRES_D(vkQueuePresentKHR)
     GXV_PRES_D(vkCreateSemaphore)
     GXV_PRES_D(vkDestroySemaphore)
-    if (!create || !p_vkDestroySurfaceKHR || !p_vkGetPhysicalDeviceSurfaceSupportKHR || !p_vkGetPhysicalDeviceSurfaceCapabilitiesKHR ||
+    if (!p_vkDestroySurfaceKHR || !p_vkGetPhysicalDeviceSurfaceSupportKHR || !p_vkGetPhysicalDeviceSurfaceCapabilitiesKHR ||
         !p_vkGetPhysicalDeviceSurfaceFormatsKHR || !p_vkCreateSwapchainKHR || !p_vkDestroySwapchainKHR || !p_vkGetSwapchainImagesKHR ||
         !p_vkAcquireNextImageKHR || !p_vkQueuePresentKHR || !p_vkCreateSemaphore || !p_vkDestroySemaphore) {
         snprintf(why, cap, "the Vulkan driver lacks an entry point the swap chain needs");
         return 0;
     }
-    memset(&si, 0, sizeof si);
-    si.sType = GXV_STYPE_WIN32_SURFACE;
-    si.hinstance = hinstance;
-    si.hwnd = native_window;
-    if (create(g_inst, &si, NULL, &g_surface) != VK_SUCCESS) {
-        snprintf(why, cap, "vkCreateWin32SurfaceKHR failed");
+    g_pres_inst = hinstance;
+    g_pres_win = native_window;
+    g_swap_want_w = w;
+    g_swap_want_h = h;
+    if (!present_create_surface(&g_swap_want_w, &g_swap_want_h, why, cap)) {
+        g_pres_inst = g_pres_win = NULL;
         return 0;
     }
-    if (p_vkGetPhysicalDeviceSurfaceSupportKHR(g_phys, g_family, g_surface, &ok) != VK_SUCCESS || !ok) {
-        snprintf(why, cap, "the queue the GPU draws on cannot present to this window");
+    if (!present_commands() || swap_make(g_swap_want_w, g_swap_want_h) <= 0) {
+        surface_destroy();
+        g_pres_inst = g_pres_win = NULL;
+        snprintf(why, cap, "the swap chain could not be made for a %dx%d client", g_swap_want_w, g_swap_want_h);
         return 0;
     }
-    for (i = 0; i < SWAP_MAX; i++)
-        if (p_vkCreateSemaphore(g_dev, &sm, NULL, &g_swap_ready[i]) != VK_SUCCESS ||
-            p_vkCreateSemaphore(g_dev, &sm, NULL, &g_swap_done[i]) != VK_SUCCESS) {
-            snprintf(why, cap, "vkCreateSemaphore failed");
-            return 0;
-        }
-    if (!present_commands() || !swap_make(w, h)) {
-        snprintf(why, cap, "the swap chain could not be made for a %dx%d client", w, h);
-        return 0;
-    }
+    plat_lock(&g_present_lock);
+    g_pres_opened = 1;
+    g_present_dead = 0;
+    plat_unlock(&g_present_lock);
     say("presenting from the GPU: a %ux%u swap chain of %u images, FIFO, format %d (V8)", g_swap_ext.width,
         g_swap_ext.height, g_swap_n, (int)g_swap_format);
     return 1;
+}
+
+void gxv_present_suspend(void)
+{
+    plat_lock(&g_present_lock);
+    if (g_pres_opened && !g_present_dead) surface_destroy();
+    plat_unlock(&g_present_lock);
 }
 
 void gxv_present_resize(int w, int h)
@@ -4478,8 +4805,8 @@ void gxv_present_resize(int w, int h)
     g_swap_stale = 1;
 }
 
-/* One present of slot `slot`: acquire, draw, submit, present. -1 when the
- * swap chain must be remade first, 0 on failure. */
+/* One present of slot `slot`: acquire, draw, submit, present. -2 when the
+ * surface was lost, -1 when the swap chain must be remade first, 0 on failure. */
 static int present_once(unsigned slot, int mode)
 {
     uint32_t img = 0;
@@ -4492,6 +4819,7 @@ static int present_once(unsigned slot, int mode)
     VkPipelineStageFlags wait = VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT;
     vkWaitForFences(g_dev, 1, &g_pres_fence, VK_TRUE, UINT64_MAX);
     r = p_vkAcquireNextImageKHR(g_dev, g_swap, UINT64_MAX, g_swap_ready[k], VK_NULL_HANDLE, &img);
+    if (r == VK_ERROR_SURFACE_LOST_KHR) return -2;
     if (r == VK_ERROR_OUT_OF_DATE_KHR) return -1;
     if (r != VK_SUCCESS && r != VK_SUBOPTIMAL_KHR) return 0;
     if (g_display && !g_swap_wait2) pace_mark(plat_mono_ns()); /* timed as submitted, FIFO's pacing */
@@ -4543,8 +4871,9 @@ static int present_once(unsigned slot, int mode)
         wi.timeout = 250000000ull;
         if (p_vkWaitForPresent2KHR(g_dev, g_swap, &wi) == VK_SUCCESS) pace_mark(plat_mono_ns());
     }
-    if (r == VK_ERROR_OUT_OF_DATE_KHR || r == VK_SUBOPTIMAL_KHR) g_swap_stale = 1;
-    else if (r != VK_SUCCESS) return 0;
+    if (r == VK_ERROR_SURFACE_LOST_KHR) return -2;
+    if (r == VK_ERROR_OUT_OF_DATE_KHR || (r == VK_SUBOPTIMAL_KHR && !g_swap_suboptimal_transform)) g_swap_stale = 1;
+    else if (r != VK_SUCCESS && r != VK_SUBOPTIMAL_KHR) return 0;
     return 1;
 }
 
@@ -4578,15 +4907,28 @@ static int present_slot(unsigned slot, unsigned interval, int mode)
     for (n = 0; n < interval && ok; n++)
         for (tries = 0; tries < 2; tries++) {
             int r;
-            if (g_swap_stale) {
+            if (!g_surface || !g_swap || g_swap_stale) {
                 queue_idle();
-                if (!swap_make(g_swap_want_w, g_swap_want_h)) {
+                if (!g_surface && !present_create_surface(&g_swap_want_w, &g_swap_want_h, NULL, 0)) {
+                    ok = 0; /* suspended or no native surface: try again later */
+                    break;
+                }
+                r = swap_make(g_swap_want_w, g_swap_want_h);
+                if (r == -2) {
+                    surface_destroy();
+                    continue;
+                }
+                if (r <= 0) {
                     ok = 0; /* minimised, or no swap chain: try again at the next frame */
                     break;
                 }
             }
             r = present_once(slot, mode);
             if (r > 0) break;
+            if (r == -2) {
+                surface_destroy();
+                continue;
+            }
             if (r == 0) {
                 ok = 0;
                 break;
@@ -4675,7 +5017,7 @@ int gxv_present(int fresh, unsigned interval, int mode, double blend, int* shown
     int ok = 1, took = 0;
     unsigned slot;
     plat_lock(&g_present_lock);
-    if (g_present_dead || !g_swap) {
+    if (g_present_dead || !g_pres_opened) {
         plat_unlock(&g_present_lock);
         return 0;
     }
@@ -4946,19 +5288,18 @@ int gxv_screen_fresh(void)
 
 static void present_shutdown(void)
 {
-    unsigned i;
     plat_lock(&g_present_lock);
     g_present_dead = 1;
+    g_pres_opened = 0;
     plat_unlock(&g_present_lock);
-    swap_free();
-    if (g_swap) p_vkDestroySwapchainKHR(g_dev, g_swap, NULL);
-    g_swap = VK_NULL_HANDLE;
-    for (i = 0; i < SWAP_MAX; i++) {
-        if (g_swap_ready[i]) p_vkDestroySemaphore(g_dev, g_swap_ready[i], NULL);
-        if (g_swap_done[i]) p_vkDestroySemaphore(g_dev, g_swap_done[i], NULL);
-    }
+    swap_destroy();
+    semaphores_free();
     if (g_surface) p_vkDestroySurfaceKHR(g_inst, g_surface, NULL);
     g_surface = VK_NULL_HANDLE;
+    if (g_ovl_pipe) vkDestroyPipeline(g_dev, g_ovl_pipe, NULL);
+    g_ovl_pipe = VK_NULL_HANDLE;
+    if (g_ovl_buf) vkDestroyBuffer(g_dev, g_ovl_buf, NULL);
+    g_ovl_buf = VK_NULL_HANDLE;
     if (g_pres_pipe) vkDestroyPipeline(g_dev, g_pres_pipe, NULL);
     if (g_pres_layout) vkDestroyPipelineLayout(g_dev, g_pres_layout, NULL);
     if (g_pres_dsl) vkDestroyDescriptorSetLayout(g_dev, g_pres_dsl, NULL);
@@ -4971,6 +5312,11 @@ static void present_shutdown(void)
     g_filt_tab = VK_NULL_HANDLE;
     compute_free(&g_filt_cs);
     if (g_pres_cpool) vkDestroyCommandPool(g_dev, g_pres_cpool, NULL);
+    g_pres_inst = g_pres_win = NULL;
+#ifdef SOA_SDL
+    if (g_sdl_pres_loader && SDL_WasInit(SDL_INIT_VIDEO)) SDL_Vulkan_UnloadLibrary();
+    g_sdl_pres_loader = 0;
+#endif
 }
 
 int gxv_built(void) { return 1; }
@@ -5034,6 +5380,8 @@ void gxv_present_resize(int w, int h)
     (void)w;
     (void)h;
 }
+
+void gxv_present_suspend(void) {}
 
 void gxv_present_overlay(int (*fn)(uint8_t* bgra, int w, int h, int stride))
 {

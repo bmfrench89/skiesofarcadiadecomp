@@ -61,6 +61,16 @@ uint32_t disc_peek(uint64_t offset, uint8_t* dst, uint32_t length);
  * padding and the system area. */
 const char* disc_name_at(uint64_t offset, uint64_t* start, uint32_t* size);
 const uint8_t* disc_fst(size_t* n); /* the file table the game sees */
+/* Disc path lookup ("field/a045a.mld", forward slashes, case-insensitive) in a
+ * raw GameCube FST buffer or the active disc/overlay FST. 1 when it resolves
+ * to a file (not a directory), 0 otherwise. */
+int disc_fst_has_file(const uint8_t* fst, size_t n, const char* path);
+int disc_has_file(const char* path);
+/* Every map ID (num << 8 | letter, num < 500, 'a'..'z') whose script and
+ * geometry ("field/aNNNx.mld" and "field/meNNNx.sct") both exist as files in
+ * `fst` (`n` bytes), written sorted to `out` (up to `cap`); returns the total
+ * count found (which may exceed `cap`). */
+int disc_fst_warp_maps(const uint8_t* fst, size_t n, uint32_t* out, int cap);
 void disc_report(void);             /* end-of-run lines, from dvd_report */
 void disc_close(void);              /* back to nothing open (the checks open several) */
 /* I5. What runs before exit 9 when the disc layer stops a run (main.c gives

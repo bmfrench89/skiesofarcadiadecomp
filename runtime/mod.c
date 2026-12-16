@@ -116,8 +116,16 @@
 #include "plat.h"
 
 /* A native mod's library beside its mod.ini: mod.dll on Windows, mod.so
- * elsewhere (portability L9). */
+ * elsewhere (portability L9). On Android, android/<abi>/mod.so is checked
+ * first so host and Android builds can coexist in one mod folder (L12g). */
 #define MOD_LIB "mod" PLAT_DL_SUFFIX
+#ifdef __ANDROID__
+#if defined(__aarch64__)
+#define MOD_ANDROID_SUB "android/arm64-v8a/" MOD_LIB
+#elif defined(__x86_64__)
+#define MOD_ANDROID_SUB "android/x86_64/" MOD_LIB
+#endif
+#endif
 
 #define MOD_MAX 32
 #define PATCH_MAX 1024
@@ -2199,7 +2207,7 @@ static void list_mod(int mi)
 static void load_one(CpuState* s, const char* root, const char* dir, const char* dol_sha1,
                      const uint8_t* dol, size_t dol_size, int has_files, unsigned files_hash)
 {
-    char path[600], ppath[600], dpath[600], line[LINE_MAX_LEN], *tok[8];
+    char path[600], ppath[600], dpath[700], line[LINE_MAX_LEN], *tok[8];
     char *ini, *patches;
     const char* t;
     size_t ini_n = 0, patches_n = 0;
@@ -2220,6 +2228,13 @@ static void load_one(CpuState* s, const char* root, const char* dir, const char*
     snprintf(path, sizeof path, "%s/%s/mod.ini", root, dir);
     snprintf(ppath, sizeof ppath, "%s/%s/patches.txt", root, dir);
     snprintf(dpath, sizeof dpath, "%s/%s/" MOD_LIB, root, dir);
+#ifdef MOD_ANDROID_SUB
+    {
+        char apath[700];
+        snprintf(apath, sizeof apath, "%s/%s/" MOD_ANDROID_SUB, root, dir);
+        if (plat_path_kind(apath, NULL) == PLAT_PATH_FILE) snprintf(dpath, sizeof dpath, "%s", apath);
+    }
+#endif
     ini = slurp_text(path, &ini_n);
     if (!ini) return; /* not a mod: the caller only asks about folders */
     w.path = path;

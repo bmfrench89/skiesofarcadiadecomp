@@ -1,0 +1,14 @@
+# Sky Sanctum overworld landing entry (id 4099) injected into me099a..q.sct.
+M04099:
+    EVAL (1)
+    EVENT_LOCK
+    ENTER (sys[10])
+    WAIT? (1)
+    DEFMO (sys[10]) (0) (DEF) (1)
+    MSG "Sky Sanctum - An uncharted ancient spire pierces the clouds."
+    FADEOUT (30)
+    WAIT? (30)
+    ACTRET (sys[10])
+    WARP "me360a.sct"
+    EVENT_UNLOCK
+    RETURN

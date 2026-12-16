@@ -1,0 +1,45 @@
+{
+  "kind": "mld_delta",
+  "operations": [
+    {
+      "op": "clear_triggers",
+      "id_range": [6000, 6999],
+      "name": "goscript"
+    },
+    {
+      "op": "remove",
+      "match": {"id": 4000, "name": "goscript"},
+      "allow_missing": true
+    },
+    {
+      "op": "add",
+      "id": 3001,
+      "name": "goscript",
+      "position": [-22.0, 4.0, -22.0],
+      "rotation": [0.0, 0.0, 0.0],
+      "scale": [4.0, 4.0, 4.0],
+      "params": [4294967295, 0, 0, 0, 0, 0, 0, 0],
+      "hit_volume": "box"
+    },
+    {
+      "op": "add",
+      "id": 6001,
+      "name": "goscript",
+      "position": [-27.5, 9.0, 27.5],
+      "rotation": [0.0, 0.0, 0.0],
+      "scale": [6.0, 8.0, 6.0],
+      "params": [0, 0, 0, 0, 0, 0, 0, 0],
+      "hit_volume": "box"
+    },
+    {
+      "op": "add",
+      "id": 6002,
+      "name": "goscript",
+      "position": [15.0, 0.0, -15.0],
+      "rotation": [0.0, 0.0, 0.0],
+      "scale": [8.0, 8.0, 8.0],
+      "params": [0, 0, 0, 0, 0, 0, 0, 0],
+      "hit_volume": "box"
+    }
+  ]
+}

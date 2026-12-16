@@ -4,6 +4,7 @@ run there (specs/android.md 3.14, L12c), the import's among them (L12d).
     python tools/android.py build                      # the debug APK
     python tools/android.py install     --serial S
     python tools/android.py push-game   --serial S [<libsoa_game.so>]
+    python tools/android.py push-mods   --serial S [--clean] [MOD_DIR ...]
     python tools/android.py push-corpus --serial S [build/fifo]
     python tools/android.py push-disc   --serial S [extracted/disc.iso]
     python tools/android.py provide     --serial S FILE [--as NAME]
@@ -61,6 +62,7 @@ import os
 import re
 import subprocess
 import sys
+import tempfile
 import time
 import urllib.request
 import xml.etree.ElementTree as ET
@@ -70,11 +72,12 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "tools"))
 
+import fetch_gpu  # noqa: E402
 import fetch_sdl  # noqa: E402
 import player_build  # noqa: E402
 import recompile  # noqa: E402
 import scenario  # noqa: E402
-from soa import dump, seam, toolchain  # noqa: E402
+from soa import dump, seam, shaders, toolchain  # noqa: E402
 from soa.hle import load_hle  # noqa: E402
 
 VENDOR = ROOT / "vendor"
@@ -126,8 +129,48 @@ def seam_files(out: Path = GENERATED) -> None:
         seam.runtime_seam_c(the_seam, bound, seam.record(True, baked)), encoding="utf-8"
     )
     (out / "runtime.map").write_text(
-        seam.version_script(the_seam, bound, extra=("SDL_main",)), encoding="utf-8"
+        seam.version_script(
+            the_seam,
+            bound,
+            extra=(
+                "SDL_main",
+                "Java_io_github_bmfrench89_soa_SoaActivity_nativeReadCompanionSnapshot",
+                "Java_io_github_bmfrench89_soa_SoaActivity_nativeCompanionCommand",
+            ),
+        ),
+        encoding="utf-8",
     )
+
+
+def shaders_uptodate(out: Path = GENERATED / "gxv") -> bool:
+    """Whether every SPIR-V header in `out` exists and is newer than the
+    shader sources and tools/soa/shaders.py."""
+    headers = [out / f"{var}.h" for _, var, _ in shaders.SHADERS]
+    if not all(h.is_file() for h in headers):
+        return False
+    src_mtime = max(p.stat().st_mtime for p in [*shaders.sources(), Path(shaders.__file__)])
+    return min(h.stat().st_mtime for h in headers) >= src_mtime
+
+
+def shader_files(out: Path = GENERATED / "gxv", verify: bool = True) -> bool:
+    """Ensure SPIR-V C headers exist up-to-date in `out` before CMake builds
+    libsoa_runtime.so (L12f). Returns True if shaders were rebuilt."""
+    if not shaders.available():
+        raise AndroidError(
+            "no glslang or Vulkan headers in vendor/: run `python tools/fetch_gpu.py`"
+        )
+    if verify:
+        bad = fetch_gpu.verify(VENDOR)
+        if bad:
+            raise AndroidError(
+                f"vendor/ is not as recorded ({bad[0]}): run `python tools/fetch_gpu.py`"
+            )
+    if shaders_uptodate(out):
+        return False
+    built, why = shaders.build(out)
+    if not built:
+        raise AndroidError(why)
+    return True
 
 
 def gradle(vendor: Path = VENDOR, get=None) -> Path:
@@ -169,6 +212,10 @@ def sdk() -> Path:
 
 def cmd_build(args: argparse.Namespace) -> int:
     seam_files()
+    rebuilt = shader_files()
+    print(
+        f"SPIR-V shaders: {'compiled' if rebuilt else 'up to date'} ({(GENERATED / 'gxv').relative_to(ROOT)})"
+    )
     aar = fetch_sdl.fetch_android(VENDOR)
     print(f"SDL3 for Android: {aar.relative_to(ROOT)}")
     exe = gradle()
@@ -327,6 +374,160 @@ def cmd_push_corpus(args: argparse.Namespace) -> int:
             put(serial, base.with_suffix(ext), f"fifo/{base.name}{ext}")
         print(f"pushed {base.name}")
     print(f"{len(captures)} capture(s) on {serial}: game data, on the owner's own device only")
+    return 0
+
+
+_MOD_SKIP_SUFFIXES = frozenset({".dll", ".so", ".dylib", ".obj", ".o", ".lib", ".exp", ".pdb"})
+_MOD_SKIP_DIRS = frozenset({"android", "__pycache__"})
+
+
+def _mod_files_to_push(mod_dir: Path) -> list[Path]:
+    """Files inside `mod_dir` to push to Android, excluding host/ABI build outputs."""
+    out: list[Path] = []
+    for path in sorted(mod_dir.rglob("*")):
+        if not path.is_file():
+            continue
+        rel = path.relative_to(mod_dir)
+        if any(part.startswith(".") or part in _MOD_SKIP_DIRS for part in rel.parts[:-1]):
+            continue
+        if rel.name.startswith(".") or path.suffix.lower() in _MOD_SKIP_SUFFIXES:
+            continue
+        for part in rel.parts:
+            if part in (".", "..") or not re.fullmatch(r"[A-Za-z0-9._-]+", part):
+                raise AndroidError(f"{path}: unsafe mod file path for Android push")
+        out.append(path)
+    return out
+
+
+def _resolve_mod_data(args: argparse.Namespace, mod_dir: Path) -> Path:
+    raw = getattr(args, "data", None)
+    if raw:
+        data_path = Path(raw)
+        if not data_path.exists():
+            raise AndroidError(f"{mod_dir}: --data path does not exist: {data_path}")
+        return data_path
+    extracted_dir = ROOT / "extracted"
+    if extracted_dir.is_dir():
+        return extracted_dir
+    extracted_iso = extracted_dir / "disc.iso"
+    if extracted_iso.is_file():
+        return extracted_iso
+    raise AndroidError(
+        f"{mod_dir}: has content.json, which requires --data <extracted_or_iso> "
+        "(or extracted/ in repo root)"
+    )
+
+
+def cmd_push_mods(args: argparse.Namespace) -> int:
+    """Build native mods (and stage content.json mods) for the device's ABI
+    into a temp folder (leaving no .so or staged binaries in mods/) and push
+    mod files + generated FST assets + android/<abi>/mod.so to files/mods/."""
+    serial = serial_of(args)
+    abi = device_abi(serial)
+    if abi not in ABIS:
+        raise AndroidError(f"{serial} is {abi}; this port builds for {', '.join(ABIS)}")
+    target = ABIS[abi].name
+
+    if args.mods:
+        mod_dirs = [Path(m) for m in args.mods]
+    else:
+        mods_root = ROOT / "mods"
+        mod_dirs = (
+            sorted(p for p in mods_root.iterdir() if p.is_dir() and (p / "mod.ini").is_file())
+            if mods_root.is_dir()
+            else []
+        )
+    if not mod_dirs:
+        raise AndroidError("no mods specified and none found in mods/")
+    for mod_dir in mod_dirs:
+        if not mod_dir.is_dir() or not (mod_dir / "mod.ini").is_file():
+            raise AndroidError(f"{mod_dir}: not a mod folder (missing mod.ini)")
+        file_name(mod_dir.name)
+    if len({d.name for d in mod_dirs}) != len(mod_dirs):
+        raise AndroidError("duplicate mod folder names in push-mods")
+
+    if args.clean:
+        run_as(serial, "rm -rf files/mods")
+
+    for mod_dir in mod_dirs:
+        mod_name = mod_dir.name
+        has_content = (mod_dir / "content.json").is_file()
+        has_code = (mod_dir / "mod.c").is_file()
+        with tempfile.TemporaryDirectory(prefix=f"soa-mod-{mod_name}-") as tmp:
+            tmp_out = Path(tmp)
+            built_so: Path | None = None
+            if has_content:
+                data_path = _resolve_mod_data(args, mod_dir)
+                stage_target = target if has_code else "none"
+                proc = subprocess.run(
+                    [
+                        sys.executable,
+                        str(ROOT / "tools" / "mod.py"),
+                        "stage",
+                        str(mod_dir),
+                        "--data",
+                        str(data_path),
+                        "--out",
+                        str(tmp_out),
+                        "--target",
+                        stage_target,
+                    ],
+                    capture_output=True,
+                    text=True,
+                    errors="replace",
+                    check=False,
+                )
+                if proc.returncode != 0:
+                    detail = ((proc.stdout or "") + (proc.stderr or "")).strip()
+                    raise AndroidError(f"{mod_dir}: stage for {target} failed:\n{detail}")
+                staged_dir = tmp_out / mod_name
+                if not staged_dir.is_dir():
+                    raise AndroidError(f"{mod_dir}: expected {staged_dir} from mod.py stage")
+                files = _mod_files_to_push(staged_dir)
+                file_root = staged_dir
+                if has_code:
+                    built_so = staged_dir / "android" / abi / "mod.so"
+                    if not built_so.is_file():
+                        raise AndroidError(f"{mod_dir}: expected {built_so} from mod.py stage")
+            else:
+                files = _mod_files_to_push(mod_dir)
+                file_root = mod_dir
+                if has_code:
+                    proc = subprocess.run(
+                        [
+                            sys.executable,
+                            str(ROOT / "tools" / "mod.py"),
+                            "build",
+                            str(mod_dir),
+                            "--target",
+                            target,
+                            "--out",
+                            str(tmp_out),
+                        ],
+                        capture_output=True,
+                        text=True,
+                        errors="replace",
+                        check=False,
+                    )
+                    if proc.returncode != 0:
+                        detail = ((proc.stdout or "") + (proc.stderr or "")).strip()
+                        raise AndroidError(f"{mod_dir}: build for {target} failed:\n{detail}")
+                    built_so = tmp_out / "android" / abi / "mod.so"
+                    if not built_so.is_file():
+                        raise AndroidError(f"{mod_dir}: expected {built_so} from mod.py build")
+
+            run_as(serial, f"rm -rf files/mods/{mod_name}")
+            for local in files:
+                rel = local.relative_to(file_root).as_posix()
+                put(serial, local, f"mods/{mod_name}/{rel}", "0644", base="files")
+            if built_so is not None:
+                put(serial, built_so, f"mods/{mod_name}/android/{abi}/mod.so", "0444", base="files")
+            kind = f" + android/{abi}/mod.so" if built_so is not None else ""
+            print(
+                f"pushed {mod_name} ({len(files)} file(s){kind}) to {serial}'s files/mods/{mod_name}"
+            )
+
+    print(f"[android] pushed {len(mod_dirs)} mod(s) for {abi} ({target}) to {serial}")
     return 0
 
 
@@ -1150,6 +1351,17 @@ def main(argv: list[str] | None = None) -> int:
     p.add_argument("--serial")
     p.add_argument("library", nargs="?")
     p.set_defaults(fn=cmd_push_game)
+    p = sub.add_parser("push-mods")
+    p.add_argument("--serial")
+    p.add_argument(
+        "--clean", action="store_true", help="remove existing files/mods on device first"
+    )
+    p.add_argument(
+        "--data",
+        help="disc data dir or ISO for content.json mods (default: extracted/ if present)",
+    )
+    p.add_argument("mods", nargs="*", help="mod folders to build and push (default: all in mods/)")
+    p.set_defaults(fn=cmd_push_mods)
     p = sub.add_parser("push-disc")
     p.add_argument("--serial")
     p.add_argument("image", nargs="?", default=str(ROOT / "extracted" / "disc.iso"))

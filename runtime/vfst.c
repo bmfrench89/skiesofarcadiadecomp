@@ -620,3 +620,139 @@ void disc_overlay_reset(void)
     g_vx_n = 0;
     g_vx_reads = g_vx_bytes = 0;
 }
+
+/* ---- FST lookup helpers (no allocations; safe on untrusted FST bytes) ----- */
+
+static uint8_t ascii_lower(uint8_t c) { return c >= 'A' && c <= 'Z' ? (uint8_t)(c - 'A' + 'a') : c; }
+
+static int fst_name_raw(const uint8_t* fst, size_t strtab, size_t str_n, uint32_t idx, const char** out)
+{
+    const uint8_t* p = fst + (size_t)idx * ENTRY;
+    uint32_t off = (uint32_t)p[1] << 16 | (uint32_t)p[2] << 8 | p[3];
+    if ((size_t)off >= str_n || !memchr(fst + strtab + off, 0, str_n - off)) return 0;
+    *out = (const char*)(fst + strtab + off);
+    return 1;
+}
+
+static int fst_walk_raw(const uint8_t* fst, size_t n, const char* path, int* is_dir_out)
+{
+    uint32_t count, d = 0;
+    size_t strtab, str_n;
+    const char* s;
+    if (!fst || n < ENTRY || !fst[0] || !path) return -1;
+    count = be32(fst + 8);
+    if (count == 0 || (size_t)count * ENTRY > n) return -1;
+    strtab = (size_t)count * ENTRY;
+    str_n = n - strtab;
+    s = path[0] == '/' ? path + 1 : path;
+    if (!*s) {
+        if (is_dir_out) *is_dir_out = 1;
+        return 0;
+    }
+    for (;;) {
+        const char* slash = strchr(s, '/');
+        size_t len = slash ? (size_t)(slash - s) : strlen(s);
+        uint32_t end = d == 0 ? count : be32(fst + (size_t)d * ENTRY + 8);
+        uint32_t i = d + 1;
+        int found = -1, found_dir = 0;
+        if (!len || end <= d || end > count) return -1;
+        while (i < end) {
+            const uint8_t* p = fst + (size_t)i * ENTRY;
+            int dir = p[0] != 0;
+            const char* nm = NULL;
+            if (!fst_name_raw(fst, strtab, str_n, i, &nm)) return -1;
+            if (strlen(nm) == len && ieq(nm, s, len)) {
+                found = (int)i;
+                found_dir = dir;
+                break;
+            }
+            if (dir) {
+                uint32_t next = be32(p + 8);
+                if (next <= i || next > end) return -1;
+                i = next;
+            } else {
+                i++;
+            }
+        }
+        if (found < 0) return -1;
+        if (!slash) {
+            if (is_dir_out) *is_dir_out = found_dir;
+            return found;
+        }
+        if (!found_dir) return -1;
+        d = (uint32_t)found;
+        s = slash + 1;
+    }
+}
+
+int disc_fst_has_file(const uint8_t* fst, size_t n, const char* path)
+{
+    int is_dir = 0;
+    int idx = fst_walk_raw(fst, n, path, &is_dir);
+    return idx > 0 && !is_dir;
+}
+
+static int parse_3digits(const char* s)
+{
+    if (s[0] < '0' || s[0] > '9' || s[1] < '0' || s[1] > '9' || s[2] < '0' || s[2] > '9') return -1;
+    return (s[0] - '0') * 100 + (s[1] - '0') * 10 + (s[2] - '0');
+}
+
+int disc_fst_warp_maps(const uint8_t* fst, size_t n, uint32_t* out, int cap)
+{
+    enum { MAP_NUM_CAP = 500, BITS_PER_NUM = 26, BITSET_BYTES = (MAP_NUM_CAP * BITS_PER_NUM + 7) / 8 };
+    uint8_t has_mld[BITSET_BYTES], has_sct[BITSET_BYTES];
+    int is_dir = 0, field_idx, total = 0;
+    uint32_t count, field_end, i, num, let;
+    size_t strtab, str_n;
+    field_idx = fst_walk_raw(fst, n, "field", &is_dir);
+    if (field_idx <= 0 || !is_dir) return 0;
+    count = be32(fst + 8);
+    strtab = (size_t)count * ENTRY;
+    str_n = n - strtab;
+    field_end = be32(fst + (size_t)field_idx * ENTRY + 8);
+    if (field_end <= (uint32_t)field_idx || field_end > count) return 0;
+    memset(has_mld, 0, sizeof has_mld);
+    memset(has_sct, 0, sizeof has_sct);
+    i = (uint32_t)field_idx + 1;
+    while (i < field_end) {
+        const uint8_t* p = fst + (size_t)i * ENTRY;
+        const char* nm = NULL;
+        size_t len;
+        if (p[0]) {
+            uint32_t next = be32(p + 8);
+            if (next <= i || next > field_end) break;
+            i = next;
+            continue;
+        }
+        if (!fst_name_raw(fst, strtab, str_n, i, &nm)) break;
+        len = strlen(nm);
+        if (len == 9 && ascii_lower((uint8_t)nm[0]) == 'a' && ieq(nm + 5, ".mld", 4)) {
+            int n3 = parse_3digits(nm + 1);
+            uint8_t ch = ascii_lower((uint8_t)nm[4]);
+            if (n3 >= 0 && n3 < MAP_NUM_CAP && ch >= 'a' && ch <= 'z') {
+                unsigned bit = (unsigned)n3 * BITS_PER_NUM + (unsigned)(ch - 'a');
+                has_mld[bit >> 3] |= (uint8_t)(1u << (bit & 7u));
+            }
+        } else if (len == 10 && ieq(nm, "me", 2) && ieq(nm + 6, ".sct", 4)) {
+            int n3 = parse_3digits(nm + 2);
+            uint8_t ch = ascii_lower((uint8_t)nm[5]);
+            if (n3 >= 0 && n3 < MAP_NUM_CAP && ch >= 'a' && ch <= 'z') {
+                unsigned bit = (unsigned)n3 * BITS_PER_NUM + (unsigned)(ch - 'a');
+                has_sct[bit >> 3] |= (uint8_t)(1u << (bit & 7u));
+            }
+        }
+        i++;
+    }
+    for (num = 0; num < MAP_NUM_CAP; num++) {
+        for (let = 0; let < BITS_PER_NUM; let++) {
+            unsigned bit = num * BITS_PER_NUM + let;
+            if ((has_mld[bit >> 3] & (1u << (bit & 7u))) && (has_sct[bit >> 3] & (1u << (bit & 7u)))) {
+                uint32_t id = (num << 8) | (uint32_t)('a' + let);
+                if (out && total < cap) out[total] = id;
+                total++;
+            }
+        }
+    }
+    return total;
+}

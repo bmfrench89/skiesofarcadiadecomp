@@ -1,0 +1,71 @@
+# Sky Sanctum Antechamber (360a) — based on Shrine Island interior geometry.
+init:
+    EVAL (1)
+    EVENT_LOCK
+    OP_93 (1)
+    OP_92 (1)
+    OP_77 (0) (23.5) (64.0) (146.5) (-70)
+    KMAP (9000)
+    OP_71 (-43) (23) (23) (0)
+    FLAG_CLR 1857
+    RETURN
+
+loop:
+    EVAL (1)
+    IF_FLAG !1857 {
+        KMAP (9000)
+        FADEIN (30)
+        FLAG_SET 1857
+        EVENT_UNLOCK
+    }
+    RETURN
+
+M00000:
+    EVAL (1)
+    IF_FLAG !24576 {
+        FLAG_SET 24576
+    }
+    RETURN
+
+M03001:
+    EVAL (1)
+    EVENT_LOCK
+    ENTER (sys[10])
+    WAIT? (1)
+    DEFMO (sys[10]) (1) (DEF) (1)
+    IF_FLAG !24577 {
+        MSG "Ancient Reliquary: Obtained a Moonberry and 1000 Gold!"
+        ITEM_ADD 240
+        FLAG_SET 24577
+    } else {
+        MSG "The Ancient Reliquary has already been claimed."
+    }
+    ACTRET (sys[10])
+    EVENT_UNLOCK
+    RETURN
+
+M06001:
+    EVAL (1)
+    EVENT_LOCK
+    ENTER (sys[10])
+    WAIT? (1)
+    DEFMO (sys[10]) (1) (DEF) (1)
+    FADEOUT (30)
+    WAIT? (30)
+    ACTRET (sys[10])
+    WARP "me099a.sct"
+    EVENT_UNLOCK
+    RETURN
+
+M06002:
+    EVAL (1)
+    EVENT_LOCK
+    ENTER (sys[10])
+    WAIT? (1)
+    DEFMO (sys[10]) (1) (DEF) (1)
+    FADEOUT (30)
+    WAIT? (30)
+    ACTRET (sys[10])
+    WARP "me360b.sct"
+    EVENT_UNLOCK
+    RETURN

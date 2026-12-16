@@ -39,10 +39,25 @@ void hle_on_report(void (*fn)(void));
 #define FIELD_RUNNING 8u
 #define SLOTS 12
 
+/* X4 verified guest addresses (gen/chunk_003.c, chunk_004.c, chunk_011.c, config/symbols.txt). */
+#define LR_SPAWN_LOOP 0x80077B5Cu      /* fn_80077428 bl fn_800770B8 return site */
+#define FN_ENEMY_RECORD_LOAD 0x80077B88u /* lookup/load enemy record by r3 = id */
+#define FN_MEM_MALLOC 0x801E1C7Cu      /* allocate r3 bytes on guest mem layer */
+#define FN_MEM_FREE 0x801E17E0u        /* free r3 block on guest mem layer */
+#define ENEMY_BASE_PTR 0x80347360u     /* active map .enp pointer inside fn_80077428/B88 */
+#define FIELD_ENP_PTR 0x80346D20u      /* fn_800C23CC field .enp (or world container) */
+#define STATIC_ENP_BUF 0x803036E8u     /* vanilla 0x2000-byte static .enp copy target */
+#define STATIC_ENP_CAP 0x2000u
+#define MEM_LIST_HEAD 0x802F674Cu      /* live memMalloc/memLayer head ptr (0x802F6748 + 4) */
+#define ENEMY_RECORD_STRIDE 0x2ACu
+#define ENP_CONTAINER_MAGIC 0x0000FFFFu
+
 static int g_log;
 static int g_force, g_forced, g_armed_said;
 static uint32_t g_force_mode, g_force_id, g_force_stage, g_force_frame;
 static unsigned long long g_calls, g_nonzero, g_changed, g_battles;
+static unsigned long long g_spawn_fixups, g_spawn_misses, g_enp_calls, g_enp_redirects;
+static uint32_t g_enp_alloc, g_heap1_fallbacks_max;
 
 /* What the last safe point saw, to log only changes. */
 static struct {
@@ -118,6 +133,74 @@ void recomp_fn_8006F4B0(CpuState* s);
 void recomp_fn_8002BD88(CpuState* s);
 void recomp_fn_8006FD6C(CpuState* s);
 void recomp_fn_80146BF4(CpuState* s);
+void recomp_fn_800C23CC(CpuState* s);
+
+static int is_guest_ram(const CpuState* s, uint32_t ea, uint32_t size)
+{
+    uint32_t off;
+    if (!s || !s->mem) return 0;
+    if (!((ea >= 0x80000000u && ea < 0x80000000u + MEM1_SIZE) ||
+          (ea >= 0xC0000000u && ea < 0xC0000000u + MEM1_SIZE)))
+        return 0;
+    off = ea & MEM_MASK;
+    return size <= MEM1_SIZE - off;
+}
+
+/* 1 if ptr is currently a live node on the guest mem layer's list (0x802F674C).
+ * Keeps reclamation safe even after fn_801E1CCC clears or resets allocations. */
+static int mem_block_live(CpuState* s, uint32_t ptr)
+{
+    uint32_t hdr, steps = 0;
+    if (!ptr || !s || !s->mem) return 0;
+    hdr = mem_r32(s, MEM_LIST_HEAD);
+    while (hdr && steps++ < 8192u) {
+        if (!is_guest_ram(s, hdr, 0x20u)) break;
+        if (mem_r32(s, hdr) == ptr) return 1;
+        hdr = mem_r32(s, hdr + 0x18u);
+    }
+    return 0;
+}
+
+static uint32_t count_heap1_fallbacks(CpuState* s)
+{
+    uint32_t hdr, count = 0, steps = 0;
+    if (!s || !s->mem) return 0;
+    hdr = mem_r32(s, MEM_LIST_HEAD);
+    while (hdr && steps++ < 8192u) {
+        if (!is_guest_ram(s, hdr, 0x20u)) break;
+        if (mem_r8(s, hdr + 0x1Fu) == 1u) count++;
+        hdr = mem_r32(s, hdr + 0x18u);
+    }
+    return count;
+}
+
+static void reclaim_enp_alloc(CpuState* s)
+{
+    uint32_t ptr = g_enp_alloc;
+    if (!ptr) return;
+    if (mem_r32(s, SOA_ENCOUNTER_ENEMIES) == ptr) return;
+    if (mem_block_live(s, ptr)) {
+        uint32_t saved_pc = s->pc, saved_lr = s->lr, saved_r3 = s->gpr[3], saved_cr = s->cr;
+        s->gpr[3] = ptr;
+        dispatch(s, FN_MEM_FREE);
+        s->gpr[3] = saved_r3;
+        s->cr = saved_cr;
+        s->lr = saved_lr;
+        s->pc = saved_pc;
+    }
+    g_enp_alloc = 0;
+}
+
+static uint32_t battle_spawn_fallback(CpuState* s)
+{
+    uint32_t base = mem_r32(s, ENEMY_BASE_PTR);
+    uint32_t first_off, fb;
+    if (!is_guest_ram(s, base, 8u)) return 0;
+    first_off = mem_r32(s, base + 4u);
+    if (first_off >= MEM1_SIZE / ENEMY_RECORD_STRIDE) return 0;
+    fb = base + first_off * ENEMY_RECORD_STRIDE;
+    return is_guest_ram(s, fb, 116u) ? fb : 0;
+}
 
 /* Recover HP (calculator 31, and Blue Rogues' heal): source r3 and target r4
  * are slots; the value lands in the target's task's work, +60. */
@@ -140,14 +223,52 @@ void fn_8006AE20(CpuState* s)
                 (int32_t)returned, source, target);
 }
 
-/* An enemy made from its record: actor r3, record r4 (a leaf). */
+/* An enemy made from its record: actor r3, record r4 (a leaf).
+ * X4: fn_80077428 caches at most 4 distinct enemy IDs (r25 = 0..3) and reads
+ * garbage stack at r1+24 when r25 >= 4 at lr 0x80077B5C. Resolve r24 & 0xFF
+ * cleanly via fn_80077B88 when that happens, and report misses rather than
+ * silently drawing garbage or swallowing a missing ID. */
 void fn_800770B8(CpuState* s)
 {
     s->pc = 0x800770B8u; /* first, as the translation's block head does: a sample in here names it (test_hle_pc) */
-    uint32_t actor = s->gpr[3], record = s->gpr[4];
+    uint32_t actor = s->gpr[3], r4_in = s->gpr[4], record = r4_in, r25 = s->gpr[25];
     int32_t hp;
     uint8_t before[276]; /* the whole actor (battle-system.md 1.2): a mod may scale any of it, not HP alone */
-    int changed = 0;
+    int changed = 0, missed = 0;
+    if (s->lr == LR_SPAWN_LOOP && r25 >= 4u) {
+        uint32_t saved_pc = s->pc, saved_lr = s->lr, saved_cr = s->cr;
+        uint32_t saved_r24 = s->gpr[24], saved_r25 = r25;
+        uint32_t id = saved_r24 & 0xFFu, resolved;
+        g_spawn_fixups++;
+        s->gpr[3] = id;
+        dispatch(s, FN_ENEMY_RECORD_LOAD);
+        resolved = s->gpr[3];
+        s->gpr[3] = actor;
+        s->gpr[24] = saved_r24;
+        s->gpr[25] = saved_r25;
+        s->cr = saved_cr;
+        s->lr = saved_lr;
+        s->pc = saved_pc;
+        if (resolved) {
+            record = resolved;
+        } else {
+            uint32_t fb = battle_spawn_fallback(s);
+            g_spawn_misses++;
+            missed = 1;
+            fprintf(stderr,
+                    "[battle] frame %u spawn miss: enemy id %u (r25 %u, r4 was %08X) resolved to NULL; %s%08X\n",
+                    gx_frame_count(), id, saved_r25, r4_in, fb ? "using fallback " : "no valid fallback at ",
+                    fb);
+            record = fb;
+        }
+        s->gpr[4] = record;
+    }
+    if (!is_guest_ram(s, actor, 276u) || !is_guest_ram(s, record, 116u)) {
+        if (!missed) g_spawn_misses++;
+        fprintf(stderr, "[battle] frame %u spawn skipped: invalid actor %08X or record %08X (r25 %u r4 %08X -> %08X)\n",
+                gx_frame_count(), actor, record, r25, r4_in, record);
+        return;
+    }
     recomp_fn_800770B8(s);
     hp = (int32_t)mem_r32(s, actor + 20);
     if (mod_event_count(MOD_EV_ENEMY_SPAWN)) {
@@ -157,8 +278,8 @@ void fn_800770B8(CpuState* s)
     }
     site(MOD_EV_ENEMY_SPAWN, changed);
     if (g_log)
-        fprintf(stderr, "[battle] frame %u spawn actor %08X record %08X hp %d -> %d\n", gx_frame_count(), actor, record,
-                hp, (int32_t)mem_r32(s, actor + 20));
+        fprintf(stderr, "[battle] frame %u spawn actor %08X record %08X hp %d -> %d (r25 %u r4 %08X -> %08X)\n",
+                gx_frame_count(), actor, record, hp, (int32_t)mem_r32(s, actor + 20), r25, r4_in, record);
 }
 
 /* An enemy's choice for slot r3: its command record filled, the type in r3. */
@@ -363,6 +484,94 @@ void fn_80146BF4(CpuState* s)
                 (int32_t)returned);
 }
 
+/* Measure active .enp buffer size before fn_800C23CC frees field assets.
+ * Single-map .enp files sit directly at field_enp with a 32-byte memMalloc
+ * header ([hdr+0] == field_enp, [hdr+4] == aligned size). World map
+ * a099a_ep.enp is a container (`0000FFFF`, u16 count, `FFFF`, count * 32-byte
+ * {name[20], off, size, -1}); measure the selected segment cleanly so vanilla
+ * world sectors <= 8192 bytes never trigger a redirect. */
+static uint32_t measure_enp_size(CpuState* s, uint32_t field_enp, uint32_t active_enp)
+{
+    uint32_t hdr, csize = 0;
+    if (!field_enp || !active_enp) return 0;
+    hdr = field_enp - 0x20u;
+    if (is_guest_ram(s, hdr, 0x20u) && mem_r32(s, hdr) == field_enp) {
+        csize = mem_r32(s, hdr + 0x04u);
+        if (!is_guest_ram(s, field_enp, csize)) csize = 0;
+    }
+    if (active_enp == field_enp) return csize;
+    if (csize >= 8u && mem_r32(s, field_enp) == ENP_CONTAINER_MAGIC && mem_r16(s, field_enp + 6u) == 0xFFFFu) {
+        uint16_t count = mem_r16(s, field_enp + 4u), k;
+        if (count <= 256u && 8u + (uint32_t)count * 32u <= csize) {
+            for (k = 0; k < count; k++) {
+                uint32_t ent = field_enp + 8u + (uint32_t)k * 32u;
+                uint32_t off = mem_r32(s, ent + 20u);
+                uint32_t sz = mem_r32(s, ent + 24u);
+                if (field_enp + off == active_enp && off <= csize && sz <= csize - off &&
+                    is_guest_ram(s, active_enp, sz))
+                    return sz;
+            }
+        }
+    }
+    hdr = active_enp - 0x20u;
+    if (is_guest_ram(s, hdr, 0x20u) && mem_r32(s, hdr) == active_enp) {
+        uint32_t sz = mem_r32(s, hdr + 0x04u);
+        if (is_guest_ram(s, active_enp, sz)) return sz;
+    }
+    return 0;
+}
+
+/* X4: Field->battle teardown copies active .enp into 0x803036E8 (0x2000 bytes).
+ * When the active .enp exceeds 8,192 bytes, keep a full copy on the guest heap
+ * and point 0x803474B8 at it after recomp_fn_800C23CC frees field_enp/ect. */
+void fn_800C23CC(CpuState* s)
+{
+    s->pc = 0x800C23CCu; /* first, as the translation's block head does: a sample in here names it (test_hle_pc) */
+    uint32_t field_enp = mem_r32(s, FIELD_ENP_PTR);
+    uint32_t active_enp = mem_r32(s, SOA_ENCOUNTER_ENEMIES);
+    uint32_t enp_size = measure_enp_size(s, field_enp, active_enp);
+    g_enp_calls++;
+    if (enp_size <= STATIC_ENP_CAP || !is_guest_ram(s, active_enp, enp_size)) {
+        reclaim_enp_alloc(s);
+        recomp_fn_800C23CC(s);
+        return;
+    }
+    {
+        uint32_t saved_pc = s->pc, saved_lr = s->lr, guest_buf = 0;
+        uint8_t* temp = (uint8_t*)malloc(enp_size);
+        if (!temp) {
+            fprintf(stderr, "[battle] frame %u enp redirect OOM: host malloc(%u) failed; capped at 8192 bytes\n",
+                    gx_frame_count(), enp_size);
+            reclaim_enp_alloc(s);
+            recomp_fn_800C23CC(s);
+            return;
+        }
+        memcpy(temp, mem_ptr(s, active_enp), enp_size);
+        if (g_enp_alloc != active_enp) reclaim_enp_alloc(s);
+        else g_enp_alloc = 0;
+        recomp_fn_800C23CC(s);
+        s->gpr[3] = enp_size;
+        dispatch(s, FN_MEM_MALLOC);
+        guest_buf = s->gpr[3];
+        s->lr = saved_lr;
+        s->pc = saved_pc;
+        if (is_guest_ram(s, guest_buf, enp_size)) {
+            memcpy(mem_ptr(s, guest_buf), temp, enp_size);
+            mem_w32(s, SOA_ENCOUNTER_ENEMIES, guest_buf);
+            g_enp_alloc = guest_buf;
+            g_enp_redirects++;
+            if (g_log)
+                fprintf(stderr, "[battle] frame %u enp redirect: %u bytes (%08X -> %08X)\n", gx_frame_count(),
+                        enp_size, active_enp, guest_buf);
+        } else {
+            fprintf(stderr,
+                    "[battle] frame %u enp redirect failed: memMalloc(%u) returned %08X; capped at 8192 bytes\n",
+                    gx_frame_count(), enp_size, guest_buf);
+        }
+        free(temp);
+    }
+}
+
 /* The turn order as the game keeps it: slots, ending at -1. */
 static void read_order(CpuState* s, int8_t* out)
 {
@@ -419,6 +628,11 @@ static void battle_safe_point(CpuState* s)
 {
     unsigned frame = gx_frame_count();
     uint32_t scene = mem_r32(s, SOA_SCENE), state = mem_r32(s, SOA_FIELD_STATE);
+    reclaim_enp_alloc(s);
+    if (scene == SCENE_BATTLE) {
+        uint32_t fb = count_heap1_fallbacks(s);
+        if (fb > g_heap1_fallbacks_max) g_heap1_fallbacks_max = fb;
+    }
     if (g_force && !g_forced && frame >= g_force_frame && scene == SCENE_FIELD && state == FIELD_RUNNING) {
         mem_w32(s, SOA_ENCOUNTER_STEPS, 0);
         mem_w32(s, SOA_BATTLE_REQUEST_MODE, g_force_mode);
@@ -465,6 +679,10 @@ static void battle_report(void)
     if (g_log || g_force)
         fprintf(stderr, "[battle] %llu battle(s), %llu damage calls (%llu nonzero), %llu actor changes logged%s\n",
                 g_battles, g_calls, g_nonzero, g_changed, g_force ? (g_forced ? "; the request was written" : "; the request was never written") : "");
+    if (g_log || g_force || g_any_event || g_enp_calls || g_spawn_fixups || g_spawn_misses || g_enp_redirects)
+        fprintf(stderr,
+                "[battle] x4: spawn fixups %llu, spawn misses %llu, enp copy calls %llu, enp redirects %llu, heap1 fallbacks peak %u\n",
+                g_spawn_fixups, g_spawn_misses, g_enp_calls, g_enp_redirects, g_heap1_fallbacks_max);
     if (!g_log && !g_any_event) return;
     for (ev = 0; ev < MOD_BATTLE_EVENTS; ev++)
         fprintf(stderr, "[battle] site %s: %llu call(s), %llu changed by a mod%s\n", k_site[ev], g_site_calls[ev],
@@ -487,6 +705,6 @@ void battle_init(void)
     }
     for (int ev = 0; ev < MOD_BATTLE_EVENTS; ev++)
         if (mod_event_count(ev)) g_any_event = 1;
-    if (g_log || g_force) tick_on_safe_point(battle_safe_point);
-    if (g_log || g_force || g_any_event) hle_on_report(battle_report);
+    tick_on_safe_point(battle_safe_point);
+    hle_on_report(battle_report);
 }

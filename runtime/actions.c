@@ -4,8 +4,9 @@
  * field is not quiet (M7a's test, savenow.c) or the target is not one it can
  * reach.
  *   warp:NNNx  the script name in warp.script, sys15 0 (the default entrance),
- *              then field.state 15, the game's own warp, last; a map of
- *              warp_maps.h only (a script and its geometry, below 500)
+ *              then field.state 15, the game's own warp, last; any 000a..499z
+ *              map in warp_maps.h or whose field/aNNNx.mld + field/meNNNx.sct
+ *              both exist in the active FST (mods via files.txt)
  *   part       a warp to 355a, the developers' part menu
  *   ending     story.vars B[76] = 'L': state 8 hands over to the staff roll
  *   fade       fade.direction 0: a field a map load left black comes back
@@ -18,6 +19,7 @@
 #define _CRT_SECURE_NO_WARNINGS
 #include "actions.h"
 #include "cpu.h"
+#include "disc.h"
 #include "eventtrack.h"
 #include "plat.h"
 #include "soa_mod.h"
@@ -31,6 +33,7 @@
 #define SCHEDULE_MAX 32
 #define ENDING_VAR 76u
 #define FIELD_WARP 15u
+#define WARP_LIST_MAX 1024
 
 unsigned gx_frame_count(void);
 int tick_on_safe_point(void (*fn)(CpuState*));
@@ -47,19 +50,83 @@ static int g_sched_n;
 static plat_a32 g_req; /* kind << 24 | map, 0 none: the menu's, from the UI thread */
 static int g_enc_off;
 static const EventTrack* g_track; /* si.c's, set by main.c */
+static uint32_t g_warp_list[WARP_LIST_MAX];
+static int g_warp_n = -1;
+static const uint8_t* g_warp_fst;
+static size_t g_warp_fst_n;
 
 void actions_set_event_track(const EventTrack* t) { g_track = t; }
 
 int actions_encounters_off(void) { return g_enc_off; }
-int actions_warp_count(void) { return WARP_MAPS; }
-uint32_t actions_warp_map(int i) { return i >= 0 && i < WARP_MAPS ? k_warp_maps[i] : 0; }
+
+/* Merge shipped k_warp_maps with any script+geometry pairs present in the
+ * active FST (e.g. mod-added/aliased maps via files.txt), keeping ascending
+ * (num << 8 | letter) order and deduplicating shared entries. */
+static void refresh_warps(const uint8_t* fst, size_t n)
+{
+    int nf = (fst && n) ? disc_fst_warp_maps(fst, n, NULL, 0) : 0;
+    uint32_t* fmaps = nf > 0 ? (uint32_t*)malloc((size_t)nf * sizeof *fmaps) : NULL;
+    int ia = 0, ib = 0, out = 0;
+    if (fmaps) nf = disc_fst_warp_maps(fst, n, fmaps, nf);
+    else nf = 0;
+    while ((ia < WARP_MAPS || ib < nf) && out < WARP_LIST_MAX) {
+        uint32_t v;
+        if (ia < WARP_MAPS && (ib >= nf || k_warp_maps[ia] < fmaps[ib])) {
+            v = k_warp_maps[ia++];
+        } else if (ib < nf && (ia >= WARP_MAPS || fmaps[ib] < k_warp_maps[ia])) {
+            v = fmaps[ib++];
+        } else {
+            v = k_warp_maps[ia++];
+            ib++;
+        }
+        g_warp_list[out++] = v;
+    }
+    free(fmaps);
+    g_warp_fst = fst;
+    g_warp_fst_n = n;
+    g_warp_n = out;
+}
+
+static void sync_warps(void)
+{
+    size_t n = 0;
+    const uint8_t* fst = disc_fst(&n);
+    if (g_warp_n >= 0 && fst == g_warp_fst && n == g_warp_fst_n) return;
+    refresh_warps(fst, n);
+}
+
+int actions_warp_count(void)
+{
+    sync_warps();
+    return g_warp_n;
+}
+
+uint32_t actions_warp_map(int i)
+{
+    sync_warps();
+    return i >= 0 && i < g_warp_n ? g_warp_list[i] : 0;
+}
 
 static int warpable(uint32_t map)
 {
-    int i;
-    for (i = 0; i < WARP_MAPS; i++)
-        if (k_warp_maps[i] == map) return 1;
-    return 0;
+    uint32_t num = map >> 8, let = map & 0xFFu;
+    int lo = 0, hi = WARP_MAPS - 1;
+    if (num >= 500u || let < 'a' || let > 'z') return 0;
+    while (lo <= hi) {
+        int mid = lo + (hi - lo) / 2;
+        if (k_warp_maps[mid] == map) return 1;
+        if (k_warp_maps[mid] < map) lo = mid + 1;
+        else hi = mid - 1;
+    }
+    {
+        size_t n = 0;
+        const uint8_t* fst = disc_fst(&n);
+        char mld[32], sct[32];
+        if (!fst || !n) return 0;
+        snprintf(mld, sizeof mld, "field/a%03u%c.mld", num, (char)let);
+        snprintf(sct, sizeof sct, "field/me%03u%c.sct", num, (char)let);
+        return disc_fst_has_file(fst, n, mld) && disc_fst_has_file(fst, n, sct);
+    }
 }
 
 int actions_request(int kind, uint32_t map)
@@ -245,7 +312,10 @@ void actions_safe_point(CpuState* s)
 
 void actions_init(void)
 {
+    size_t fst_n = 0;
+    const uint8_t* fst = disc_fst(&fst_n);
     const char* text = getenv("SOA_ACTION");
+    refresh_warps(fst, fst_n);
     if (text && *text && actions_parse(text) > 0)
         fprintf(stderr, "[action] SOA_ACTION: %d action(s) scheduled\n", g_sched_n);
     tick_on_safe_point(actions_safe_point);

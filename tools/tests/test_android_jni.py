@@ -41,7 +41,15 @@ PRIMITIVE = {
 }
 
 
-def descriptor(java_type: str) -> str:
+def _java_imports(text: str) -> dict[str, str]:
+    """Unqualified Java class names imported in source, mapped to full names."""
+    out: dict[str, str] = {}
+    for fqn in re.findall(r"^\s*import\s+([\w.]+)\s*;", text, re.M):
+        out[fqn.rsplit(".", 1)[-1]] = fqn
+    return out
+
+
+def descriptor(java_type: str, imports: dict[str, str] | None = None) -> str:
     """A Java type as source or a keep rule spells it, as JNI writes it."""
     t = java_type.strip()
     dims = t.count("[]")
@@ -49,13 +57,13 @@ def descriptor(java_type: str) -> str:
     if base in PRIMITIVE:
         one = PRIMITIVE[base]
     else:
-        if "." not in base:  # only java.lang's names go unqualified in SoaActivity.java
-            base = f"java.lang.{base}"
+        if "." not in base:  # unqualified names: imported classes or java.lang
+            base = imports[base] if imports and base in imports else f"java.lang.{base}"
         one = f"L{base.replace('.', '/')};"
     return "[" * dims + one
 
 
-def signature(ret: str, params: str) -> str:
+def signature(ret: str, params: str, imports: dict[str, str] | None = None) -> str:
     """(params)ret, from a declaration's text: each parameter its type, less
     `final` and its name (a keep rule's has no name)."""
     types = []
@@ -64,7 +72,7 @@ def signature(ret: str, params: str) -> str:
         if not words:
             continue
         types.append(words[0] if len(words) == 1 else " ".join(words[:-1]))
-    return "(" + "".join(descriptor(t) for t in types) + ")" + descriptor(ret)
+    return "(" + "".join(descriptor(t, imports) for t in types) + ")" + descriptor(ret, imports)
 
 
 def looked_up() -> dict[str, str]:
@@ -75,9 +83,32 @@ def looked_up() -> dict[str, str]:
     return found
 
 
+def native_methods() -> dict[str, str]:
+    """Every native method SoaActivity.java declares: name to JNI signature."""
+    text = ACTIVITY.read_text(encoding="utf-8")
+    imports = _java_imports(text)
+    out: dict[str, str] = {}
+    for ret, name, params in re.findall(
+        r"^\s*(?:public|protected|private)?\s*(?:static\s+)?native\s+"
+        r"([\w.]+(?:\[\])*)\s+(\w+)\s*\(([^)]*)\)\s*;",
+        text,
+        re.M,
+    ):
+        out[name] = signature(ret, params, imports)
+    return out
+
+
+def c_native_exports() -> set[str]:
+    """Every Java_..._SoaActivity_<name> JNI function exported by runtime/android.c."""
+    text = ANDROID_C.read_text(encoding="utf-8")
+    prefix = "Java_" + CLASS.replace(".", "_") + "_"
+    return set(re.findall(re.escape(prefix) + r"(\w+)\s*\(", text))
+
+
 def declared() -> dict[str, list[str]]:
     """Every method and field SoaActivity.java declares: name to signatures."""
     text = ACTIVITY.read_text(encoding="utf-8")
+    imports = _java_imports(text)
     out: dict[str, list[str]] = {}
     for ret, name, params in re.findall(
         r"^\s*(?:@Override\s+)?(?:public|protected|private)?\s*(?:static\s+)?(?:final\s+)?"
@@ -86,7 +117,9 @@ def declared() -> dict[str, list[str]]:
         re.M,
     ):
         if ret not in ("new", "return", "else"):
-            out.setdefault(name, []).append(signature(ret, params))
+            out.setdefault(name, []).append(signature(ret, params, imports))
+    for name, sig in native_methods().items():
+        out.setdefault(name, []).append(sig)
     for ftype, name in re.findall(
         r"^\s*(?:public|protected|private)?\s*(?:static\s+)?(?:volatile\s+)?(?:final\s+)?"
         r"([\w.]+(?:\[\])*)\s+(\w+)\s*(?:=[^;]*)?;",
@@ -94,7 +127,7 @@ def declared() -> dict[str, list[str]]:
         re.M,
     ):
         if ftype not in ("return", "throw"):
-            out.setdefault(name, []).append(descriptor(ftype))
+            out.setdefault(name, []).append(descriptor(ftype, imports))
     return out
 
 
@@ -108,7 +141,11 @@ def kept() -> dict[str, str]:
         line = line.split("#", 1)[0].strip().rstrip(";").strip()
         if not line:
             continue
-        line = re.sub(r"^(public|protected|private)\s+", "", line)
+        line = re.sub(
+            r"^(?:(?:public|protected|private|static|native|final|synchronized)\s+)+",
+            "",
+            line,
+        )
         m = re.fullmatch(r"([\w.]+(?:\[\])*)\s+(\w+)\s*\(([^)]*)\)", line)
         if m:
             out[m.group(2)] = signature(m.group(1), m.group(3))
@@ -145,7 +182,16 @@ def test_the_box_override_is_the_one_sdl_calls():
     )
 
 
+def test_native_companion_methods_match_android_c():
+    natives = native_methods()
+    exports = c_native_exports()
+    assert set(natives) == exports
+    assert natives["nativeReadCompanionSnapshot"] == "(Ljava/nio/ByteBuffer;)Z"
+    assert natives["nativeCompanionCommand"] == "(II)Z"
+
+
 def test_proguard_keeps_exactly_those():
     want = dict(looked_up())
     want[SDL_BOX[0]] = SDL_BOX[1]
+    want.update(native_methods())
     assert kept() == want

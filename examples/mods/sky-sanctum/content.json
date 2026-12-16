@@ -1,0 +1,52 @@
+{
+  "version": 1,
+  "operations": [
+    {
+      "op": "mld_patch",
+      "base": "field/a099a.mld",
+      "deltas": ["maps/a099a_island.json"],
+      "dst": "field/a099a.mld"
+    },
+    {
+      "op": "sct_inject",
+      "base": "field/me099{phase}.sct",
+      "phases": "a..q",
+      "exclude_phases": ["n"],
+      "patch": "scripts/world_island.txt",
+      "dst": "field/me099{phase}.sct"
+    },
+    {
+      "op": "mld_patch",
+      "base": "field/a101b.mld",
+      "deltas": ["maps/a360a_objects.json"],
+      "dst": "field/a360a.mld"
+    },
+    {
+      "op": "sct_assemble",
+      "src": "scripts/me360a.txt",
+      "dst": "field/me360a.sct"
+    },
+    {
+      "op": "enp_build",
+      "src": "encounters/a360a_ep.json",
+      "dst": "field/a360a_ep.enp",
+      "ect_dst": "field/a360a.ect"
+    },
+    {
+      "op": "mld_patch",
+      "base": "field/a028f.mld",
+      "deltas": ["maps/a360b_objects.json"],
+      "dst": "field/a360b.mld"
+    },
+    {
+      "op": "sct_assemble",
+      "src": "scripts/me360b.txt",
+      "dst": "field/me360b.sct"
+    },
+    {
+      "op": "evp_patch",
+      "deltas": ["bosses/aether_warden.json"],
+      "dst": "battle/epevent.evp"
+    }
+  ]
+}

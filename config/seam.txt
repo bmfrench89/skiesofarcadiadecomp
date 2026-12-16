@@ -6,8 +6,8 @@
 #               directly (nm of the translated objects, 2026-10-05). The
 #               bindings config/hle.txt names cross too, as fn_XXXXXXXX.
 # libc NAME     a C library symbol the game library may import, beside them
-# twin ADDR     a translated function the self test runs by address
-#               (runtime/selftest.c); the table's twin() answers it
+# twin ADDR     a translated function the runtime runs by address
+#               (runtime/selftest.c, battle.c, savext.c); the table's twin() answers it
 runtime dec_read
 runtime dec_write
 runtime g_watch_addr
@@ -19,6 +19,8 @@ runtime guest_timebase_hi
 runtime guest_timebase_lo
 runtime guest_trap
 runtime gx_pipe_write
+runtime hook_801A4334
+runtime hook_801A4670
 runtime hook_80237BA8
 runtime irq_poll
 runtime mmio_read8
@@ -48,6 +50,20 @@ libc __cxa_atexit
 libc __register_atfork
 twin 0x80005434
 twin 0x80005520
+twin 0x80010340
+twin 0x800108EC
+twin 0x8002BD88
+twin 0x8006AE20
+twin 0x8006EF48
+twin 0x8006F4B0
+twin 0x8006FD6C
+twin 0x80070C18
+twin 0x800770B8
+twin 0x8008A424
+twin 0x800C23CC
+twin 0x80146BF4
+twin 0x801A4354
+twin 0x801CAF30
 twin 0x801EF7E0
 twin 0x80232E38
 twin 0x80232E64
