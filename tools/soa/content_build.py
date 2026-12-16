@@ -10,6 +10,7 @@ Supported ``content.json`` operations:
   - ``sct_inject``: ``{"base": ..., "patch": ..., "dst": ...}`` (supports
     ``phases``, ``exclude_phases``, glob wildcards, or ``bases``)
   - ``mld_patch``: ``{"base": ..., "deltas": [...], "dst": ...}``
+  - ``mld_build``: ``{"src": ..., "dst": ...}`` (or inline ``mesh``/``objects``)
   - ``enp_build``: ``{"src": ..., "dst": ..., "ect_dst": ...}``
   - ``evp_patch``: ``{"deltas": [...], "dst": ...}``
 """
@@ -75,8 +76,19 @@ class SctInjectTask:
 class MldPatchTask:
     mod_idx: int
     mod_id: str
+    mod_dir: Path
     base: str
     deltas: tuple[Path, ...]
+    dst: str
+
+
+@dataclass(frozen=True)
+class MldBuildTask:
+    mod_idx: int
+    mod_id: str
+    src: Path | None
+    spec: Mapping[str, Any] | None
+    base_dir: Path
     dst: str
 
 
@@ -101,7 +113,9 @@ class EvpPatchTask:
     allow_many_kinds: bool = False
 
 
-ContentTask = SctAssembleTask | SctInjectTask | MldPatchTask | EnpBuildTask | EvpPatchTask
+ContentTask = (
+    SctAssembleTask | SctInjectTask | MldPatchTask | MldBuildTask | EnpBuildTask | EvpPatchTask
+)
 
 
 @dataclass(frozen=True)
@@ -250,6 +264,53 @@ def _resolve_glob_bases(
     return sorted(matched, key=str.lower)
 
 
+def _resolve_base_dst_pairs(
+    entry: Mapping[str, Any],
+    *,
+    manifest_path: Path,
+    idx: int,
+    fst_paths: Sequence[str],
+    fst_map: Mapping[str, str],
+) -> list[tuple[str, str]]:
+    """Expand ``bases``, ``phases``, glob, or single ``base``/``dst`` pairs."""
+    exclude = entry.get("exclude", ())
+    if "bases" in entry:
+        bases = [normalize_disc_path(str(b)) for b in entry["bases"]]
+        dsts = (
+            [normalize_disc_path(str(d)) for d in entry["dsts"]] if "dsts" in entry else list(bases)
+        )
+        if len(bases) != len(dsts):
+            raise ContentBuildError(f"{manifest_path}: operation[{idx}] bases/dsts length mismatch")
+    elif "phases" in entry:
+        base_tpl = str(entry["base"])
+        dst_tpl = str(entry.get("dst", base_tpl))
+        phases = _expand_phases(entry["phases"], entry.get("exclude_phases", ()))
+        bases = [normalize_disc_path(base_tpl.format(phase=ph)) for ph in phases]
+        dsts = [normalize_disc_path(dst_tpl.format(phase=ph)) for ph in phases]
+    else:
+        base_raw = str(entry["base"])
+        if any(ch in base_raw for ch in ("*", "?")):
+            bases = _resolve_glob_bases(base_raw, fst_paths, exclude)
+            if "dst" in entry and entry["dst"] != base_raw:
+                raise ContentBuildError(
+                    f"{manifest_path}: operation[{idx}] cannot map glob base to single dst"
+                )
+            dsts = list(bases)
+        else:
+            b_norm = normalize_disc_path(base_raw)
+            d_norm = normalize_disc_path(str(entry.get("dst", b_norm)))
+            bases, dsts = [b_norm], [d_norm]
+
+    pairs: list[tuple[str, str]] = []
+    for b_path, d_path in zip(bases, dsts, strict=True):
+        if b_path.lower() not in fst_map:
+            raise ContentBuildError(
+                f"{manifest_path}: operation[{idx}] base {b_path!r} not in disc data"
+            )
+        pairs.append((fst_map[b_path.lower()], d_path))
+    return pairs
+
+
 def _expand_manifest_tasks(
     mod_idx: int,
     mod_info: ModInfo,
@@ -294,56 +355,24 @@ def _expand_manifest_tasks(
         elif op == "sct_inject":
             patch = resolve_mod_source(mod_info.folder, str(entry["patch"]))
             validate = bool(entry.get("validate", True))
-            exclude = entry.get("exclude", ())
-            if "bases" in entry:
-                bases = [normalize_disc_path(str(b)) for b in entry["bases"]]
-                dsts = (
-                    [normalize_disc_path(str(d)) for d in entry["dsts"]]
-                    if "dsts" in entry
-                    else list(bases)
-                )
-                if len(bases) != len(dsts):
-                    raise ContentBuildError(
-                        f"{manifest_path}: operation[{idx}] bases/dsts length mismatch"
-                    )
-            elif "phases" in entry:
-                base_tpl = str(entry["base"])
-                dst_tpl = str(entry.get("dst", base_tpl))
-                phases = _expand_phases(entry["phases"], entry.get("exclude_phases", ()))
-                bases = [normalize_disc_path(base_tpl.format(phase=ph)) for ph in phases]
-                dsts = [normalize_disc_path(dst_tpl.format(phase=ph)) for ph in phases]
-            else:
-                base_raw = str(entry["base"])
-                if any(ch in base_raw for ch in ("*", "?")):
-                    bases = _resolve_glob_bases(base_raw, fst_paths, exclude)
-                    if "dst" in entry and entry["dst"] != base_raw:
-                        raise ContentBuildError(
-                            f"{manifest_path}: operation[{idx}] cannot map glob base to single dst"
-                        )
-                    dsts = list(bases)
-                else:
-                    b_norm = normalize_disc_path(base_raw)
-                    d_norm = normalize_disc_path(str(entry.get("dst", b_norm)))
-                    bases, dsts = [b_norm], [d_norm]
-
-            for b_path, d_path in zip(bases, dsts, strict=True):
-                if b_path.lower() not in fst_map:
-                    raise ContentBuildError(
-                        f"{manifest_path}: operation[{idx}] base {b_path!r} not in disc data"
-                    )
+            for b_path, d_path in _resolve_base_dst_pairs(
+                entry,
+                manifest_path=manifest_path,
+                idx=idx,
+                fst_paths=fst_paths,
+                fst_map=fst_map,
+            ):
                 tasks.append(
                     SctInjectTask(
                         mod_idx=mod_idx,
                         mod_id=mod_info.mod_id,
-                        base=fst_map[b_path.lower()],
+                        base=b_path,
                         patch=patch,
                         dst=d_path,
                         validate=validate,
                     )
                 )
         elif op == "mld_patch":
-            base = normalize_disc_path(str(entry["base"]))
-            dst = normalize_disc_path(str(entry["dst"]))
             raw_deltas = entry.get("deltas")
             if raw_deltas is None and "delta" in entry:
                 raw_deltas = [entry["delta"]]
@@ -352,12 +381,44 @@ def _expand_manifest_tasks(
                     f"{manifest_path}: operation[{idx}] mld_patch requires non-empty 'deltas'"
                 )
             deltas = tuple(resolve_mod_source(mod_info.folder, str(d)) for d in raw_deltas)
+            for b_path, d_path in _resolve_base_dst_pairs(
+                entry,
+                manifest_path=manifest_path,
+                idx=idx,
+                fst_paths=fst_paths,
+                fst_map=fst_map,
+            ):
+                tasks.append(
+                    MldPatchTask(
+                        mod_idx=mod_idx,
+                        mod_id=mod_info.mod_id,
+                        mod_dir=mod_info.folder,
+                        base=b_path,
+                        deltas=deltas,
+                        dst=d_path,
+                    )
+                )
+        elif op == "mld_build":
+            dst = normalize_disc_path(str(entry["dst"]))
+            src_path: Path | None = None
+            inline_spec: Mapping[str, Any] | None = None
+            if "src" in entry:
+                src_path = resolve_mod_source(mod_info.folder, str(entry["src"]))
+            elif "spec" in entry and isinstance(entry["spec"], Mapping):
+                inline_spec = entry["spec"]
+            elif any(k in entry for k in ("mesh", "objects", "ground")):
+                inline_spec = {k: v for k, v in entry.items() if k not in ("op", "type", "dst")}
+            else:
+                raise ContentBuildError(
+                    f"{manifest_path}: operation[{idx}] mld_build requires 'src' or inline 'mesh'/'objects'"
+                )
             tasks.append(
-                MldPatchTask(
+                MldBuildTask(
                     mod_idx=mod_idx,
                     mod_id=mod_info.mod_id,
-                    base=base,
-                    deltas=deltas,
+                    src=src_path,
+                    spec=inline_spec,
+                    base_dir=mod_info.folder,
                     dst=dst,
                 )
             )
@@ -513,6 +574,34 @@ def _compile_single_or_merged_group(
             )
         ]
 
+    if isinstance(first, MldBuildTask):
+        if len(group_tasks) > 1:
+            mods = ", ".join(t.mod_id for t in group_tasks)
+            raise ContentConflictError(f"multiple mods target {dst} with mld_build ({mods})")
+        try:
+            if first.src is not None:
+                spec = json.loads(first.src.read_text(encoding="utf-8"))
+            else:
+                spec = dict(first.spec or {})
+            data = mld.build_mld_bytes(spec, base_dir=first.base_dir)
+        except json.JSONDecodeError as exc:
+            src_name = first.src.name if first.src is not None else "inline"
+            raise ContentBuildError(f"mld_build invalid JSON on {dst} ({src_name}): {exc}") from exc
+        except mld.MldConflictError as exc:
+            raise ContentConflictError(f"mld_build conflict on {dst}: {exc}") from exc
+        except mld.MldError as exc:
+            raise ContentBuildError(f"mld_build failed on {dst}: {exc}") from exc
+        assigned_counts[first.mod_idx] += 1
+        return [
+            BuiltArtifact(
+                owner_mod_idx=first.mod_idx,
+                dst=dst,
+                verb=verb,
+                data=data,
+                sources=(first.mod_id,),
+            )
+        ]
+
     # Mergeable patch types: require uniform task type and identical base.
     task_types = {type(t) for t in group_tasks}
     if len(task_types) != 1:
@@ -561,6 +650,7 @@ def _compile_single_or_merged_group(
 
     if isinstance(first, MldPatchTask):
         all_deltas: list[dict[str, Any]] = []
+        delta_base_dirs: list[Path] = []
         for t in group_tasks:
             assert isinstance(t, MldPatchTask)
             for dp in t.deltas:
@@ -569,8 +659,9 @@ def _compile_single_or_merged_group(
                 except json.JSONDecodeError as exc:
                     raise ContentBuildError(f"{dp}: invalid MLD delta JSON: {exc}") from exc
                 all_deltas.append(loaded)
+                delta_base_dirs.append(t.mod_dir)
         try:
-            out_bytes = mld.patch_bytes(base_bytes, all_deltas)
+            out_bytes = mld.patch_bytes(base_bytes, all_deltas, delta_base_dirs=delta_base_dirs)
         except mld.MldConflictError as exc:
             raise ContentConflictError(f"mld_patch conflict on {dst}: {exc}") from exc
         except mld.MldError as exc:

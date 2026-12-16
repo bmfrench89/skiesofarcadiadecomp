@@ -1087,6 +1087,22 @@ int mod_claims_check(const uint8_t* text, uint32_t n)
 
 int mod_claims_count(void) { return g_claim_n; }
 
+int mod_loaded(const char* id);
+
+int mod_query_claims(ModClaimInfo* out, int max_claims)
+{
+    int i, n = 0;
+    if (!out || max_claims <= 0) return 0;
+    for (i = 0; i < g_claim_n && n < max_claims; i++) {
+        if (!mod_loaded(g_claims[i].mod)) continue;
+        snprintf(out[n].mod_id, sizeof out[n].mod_id, "%s", g_claims[i].mod);
+        snprintf(out[n].claim_name, sizeof out[n].claim_name, "%s", g_claims[i].name);
+        out[n].flag_id = (uint16_t)g_claims[i].number;
+        n++;
+    }
+    return n;
+}
+
 static int save_register(int ev, void* fn, void* user)
 {
     int i;

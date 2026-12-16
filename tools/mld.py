@@ -43,9 +43,11 @@ CLI examples:
 from __future__ import annotations
 
 import argparse
+import base64
 import copy
 import json
 import math
+import re
 import struct
 import sys
 from collections.abc import Mapping, Sequence
@@ -703,6 +705,1761 @@ def build_box_hit_volume(hx: float = 0.5, hy: float = 0.5, hz: float = 0.5) -> b
 
 
 # ---------------------------------------------------------------------------
+# T8: Custom 3D Mesh Parser, Vertex-Colored NJCM & Walkable GRND Compiler
+# ---------------------------------------------------------------------------
+
+VALID_COLLISION_MODES = ("none", "floor", "wall", "both")
+
+
+@dataclass(frozen=True)
+class MeshMaterial:
+    """Material settings for a textureless vertex-lit Ninja Chunk part."""
+
+    name: str = "default"
+    diffuse: tuple[int, int, int, int] = (255, 255, 255, 255)
+    ambient: tuple[int, int, int, int] = (255, 255, 255, 255)
+    unlit: bool = False
+    double_sided: bool = False
+    translucent: bool = False
+
+
+@dataclass
+class MeshPart:
+    """A single sub-mesh compiled to one ``NJS_CNK_OBJECT``/``NJS_CNK_MODEL``."""
+
+    name: str
+    vertices: list[tuple[float, float, float]]
+    triangles: list[tuple[int, int, int]]
+    normals: list[tuple[float, float, float]] | None = None
+    colors: list[tuple[int, int, int, int]] | None = None
+    uvs: list[tuple[float, float]] | None = None
+    material: MeshMaterial = field(default_factory=MeshMaterial)
+    translation: tuple[float, float, float] = (0.0, 0.0, 0.0)
+    rotation: tuple[float, float, float] = (0.0, 0.0, 0.0)
+    scale: tuple[float, float, float] = (1.0, 1.0, 1.0)
+    visible: bool = True
+    collision: str = "none"
+    encounter_zone: int = 0
+
+
+@dataclass
+class MeshData:
+    """In-memory 3D mesh composed of one or more :class:`MeshPart` objects."""
+
+    name: str = "custom_mesh"
+    parts: list[MeshPart] = field(default_factory=list)
+
+
+def _clamp_u8(val: float) -> int:
+    return max(0, min(255, int(round(val))))
+
+
+def _parse_rgba(
+    val: Any, default: tuple[int, int, int, int] = (255, 255, 255, 255)
+) -> tuple[int, int, int, int]:
+    if val is None:
+        return default
+    if isinstance(val, str):
+        s = val.strip().lstrip("#")
+        if len(s) == 6:
+            return (int(s[0:2], 16), int(s[2:4], 16), int(s[4:6], 16), 255)
+        if len(s) == 8:
+            return (int(s[0:2], 16), int(s[2:4], 16), int(s[4:6], 16), int(s[6:8], 16))
+        raise MldError(f"invalid hex color {val!r}; expected RRGGBB or RRGGBBAA")
+    if isinstance(val, (list, tuple)) and len(val) in (3, 4):
+        is_float_norm = any(isinstance(c, float) for c in val) and max(float(c) for c in val) <= 1.0
+        scale = 255.0 if is_float_norm else 1.0
+        r = _clamp_u8(float(val[0]) * scale)
+        g = _clamp_u8(float(val[1]) * scale)
+        b = _clamp_u8(float(val[2]) * scale)
+        a = _clamp_u8(float(val[3]) * scale) if len(val) == 4 else 255
+        return (r, g, b, a)
+    raise MldError(f"invalid RGBA color {val!r}")
+
+
+def _bams_deg(deg: float) -> int:
+    """Convert angle in degrees into signed 32-bit Ninja BAMS."""
+    val = int(round((deg % 360.0) * (65536.0 / 360.0))) & 0xFFFF
+    return val - 0x10000 if val >= 0x8000 else val
+
+
+def _triangulate_face(indices: Sequence[int], n_verts: int) -> list[tuple[int, int, int]]:
+    if len(indices) < 3:
+        return []
+    resolved: list[int] = []
+    for raw_i in indices:
+        idx = int(raw_i)
+        if idx < 0:
+            idx += n_verts
+        if idx < 0 or idx >= n_verts:
+            raise MldError(f"face index {raw_i} out of range for {n_verts} vertices")
+        resolved.append(idx)
+    out: list[tuple[int, int, int]] = []
+    v0 = resolved[0]
+    for k in range(1, len(resolved) - 1):
+        i1, i2 = resolved[k], resolved[k + 1]
+        if len({v0, i1, i2}) == 3:
+            out.append((v0, i1, i2))
+    return out
+
+
+def _cross(
+    a: tuple[float, float, float],
+    b: tuple[float, float, float],
+    c: tuple[float, float, float],
+) -> tuple[float, float, float]:
+    abx, aby, abz = b[0] - a[0], b[1] - a[1], b[2] - a[2]
+    acx, acy, acz = c[0] - a[0], c[1] - a[1], c[2] - a[2]
+    return (
+        aby * acz - abz * acy,
+        abz * acx - abx * acz,
+        abx * acy - aby * acx,
+    )
+
+
+def _normalize(
+    v: tuple[float, float, float], fallback: tuple[float, float, float] = (0.0, 1.0, 0.0)
+) -> tuple[float, float, float]:
+    length = math.sqrt(v[0] * v[0] + v[1] * v[1] + v[2] * v[2])
+    if length <= 1e-12:
+        return fallback
+    inv = 1.0 / length
+    return (v[0] * inv, v[1] * inv, v[2] * inv)
+
+
+def _compute_vertex_normals(
+    vertices: Sequence[tuple[float, float, float]],
+    triangles: Sequence[tuple[int, int, int]],
+) -> list[tuple[float, float, float]]:
+    acc = [[0.0, 0.0, 0.0] for _ in vertices]
+    for i0, i1, i2 in triangles:
+        nx, ny, nz = _cross(vertices[i0], vertices[i1], vertices[i2])
+        for idx in (i0, i1, i2):
+            acc[idx][0] += nx
+            acc[idx][1] += ny
+            acc[idx][2] += nz
+    return [_normalize((n[0], n[1], n[2])) for n in acc]
+
+
+def _rotate_euler_xyz(
+    v: tuple[float, float, float], rot_deg: tuple[float, float, float]
+) -> tuple[float, float, float]:
+    x, y, z = v
+    rx, ry, rz = (math.radians(a) for a in rot_deg)
+    if rx:
+        cx, sx = math.cos(rx), math.sin(rx)
+        y, z = y * cx - z * sx, y * sx + z * cx
+    if ry:
+        cy, sy = math.cos(ry), math.sin(ry)
+        x, z = x * cy + z * sy, -x * sy + z * cy
+    if rz:
+        cz, sz = math.cos(rz), math.sin(rz)
+        x, y = x * cz - y * sz, x * sz + y * cz
+    return (x, y, z)
+
+
+def _transform_point(
+    v: tuple[float, float, float],
+    translation: tuple[float, float, float],
+    rotation: tuple[float, float, float],
+    scale: tuple[float, float, float],
+) -> tuple[float, float, float]:
+    sx, sy, sz = v[0] * scale[0], v[1] * scale[1], v[2] * scale[2]
+    rx, ry, rz = _rotate_euler_xyz((sx, sy, sz), rotation)
+    return (rx + translation[0], ry + translation[1], rz + translation[2])
+
+
+def _resolve_mesh_path(path_arg: str | Path, *, base_dir: Path | None = None) -> Path:
+    raw = Path(path_arg)
+    if base_dir is not None:
+        if raw.is_absolute():
+            raise MldError(f"mesh path {path_arg!r} must be relative when base_dir is set")
+        root = base_dir.resolve()
+        cand = (root / raw).resolve()
+        try:
+            cand.relative_to(root)
+        except ValueError as exc:
+            raise MldError(f"mesh path {path_arg!r} escapes base directory {root}") from exc
+    else:
+        cand = raw
+    if not cand.is_file():
+        raise MldError(f"mesh file not found: {cand}")
+    return cand
+
+
+def _parse_material(spec: Any, registry: Mapping[str, MeshMaterial] | None = None) -> MeshMaterial:
+    if spec is None:
+        return MeshMaterial()
+    if isinstance(spec, str):
+        if registry and spec in registry:
+            return registry[spec]
+        raise MldError(f"unknown material reference {spec!r}")
+    if not isinstance(spec, Mapping):
+        raise MldError(f"material spec must be an object or name, got {type(spec).__name__}")
+    diff = _parse_rgba(spec.get("diffuse", spec.get("color")), (255, 255, 255, 255))
+    amb = _parse_rgba(spec.get("ambient"), (255, 255, 255, 255))
+    translucent = bool(spec.get("translucent", diff[3] < 255))
+    return MeshMaterial(
+        name=str(spec.get("name", "material")),
+        diffuse=diff,
+        ambient=amb,
+        unlit=bool(spec.get("unlit", False)),
+        double_sided=bool(spec.get("double_sided", False)),
+        translucent=translucent,
+    )
+
+
+def _append_flat_quad(
+    verts: list[tuple[float, float, float]],
+    norms: list[tuple[float, float, float]],
+    cols: list[tuple[int, int, int, int]],
+    tris: list[tuple[int, int, int]],
+    p0: tuple[float, float, float],
+    p1: tuple[float, float, float],
+    p2: tuple[float, float, float],
+    p3: tuple[float, float, float],
+    c0: tuple[int, int, int, int],
+    c1: tuple[int, int, int, int],
+    c2: tuple[int, int, int, int],
+    c3: tuple[int, int, int, int],
+) -> None:
+    """Append CCW quad (p0, p1, p2, p3) with shared crisp flat normal."""
+    n = _normalize(_cross(p0, p1, p2))
+    base = len(verts)
+    verts.extend((p0, p1, p2, p3))
+    norms.extend((n, n, n, n))
+    cols.extend((c0, c1, c2, c3))
+    tris.append((base, base + 1, base + 2))
+    tris.append((base, base + 2, base + 3))
+
+
+def _append_flat_tri(
+    verts: list[tuple[float, float, float]],
+    norms: list[tuple[float, float, float]],
+    cols: list[tuple[int, int, int, int]],
+    tris: list[tuple[int, int, int]],
+    p0: tuple[float, float, float],
+    p1: tuple[float, float, float],
+    p2: tuple[float, float, float],
+    c0: tuple[int, int, int, int],
+    c1: tuple[int, int, int, int],
+    c2: tuple[int, int, int, int],
+) -> None:
+    n = _normalize(_cross(p0, p1, p2))
+    base = len(verts)
+    verts.extend((p0, p1, p2))
+    norms.extend((n, n, n))
+    cols.extend((c0, c1, c2))
+    tris.append((base, base + 1, base + 2))
+
+
+def _build_primitive_geometry(
+    spec: Mapping[str, Any],
+) -> tuple[
+    list[tuple[float, float, float]],
+    list[tuple[float, float, float]],
+    list[tuple[int, int, int, int]] | None,
+    list[tuple[int, int, int]],
+]:
+    kind = str(spec["primitive"]).strip().lower()
+    cx, cy, cz = _vec3(spec.get("center", (0.0, 0.0, 0.0)), "primitive center")
+    base_col = _parse_rgba(spec.get("color"), (220, 225, 240, 255))
+    top_col = _parse_rgba(spec.get("top_color"), base_col)
+    bot_col = _parse_rgba(spec.get("bottom_color"), base_col)
+    side_col = _parse_rgba(spec.get("side_color"), base_col)
+    use_colors = any(
+        k in spec
+        for k in ("color", "top_color", "bottom_color", "side_color", "center_color", "edge_color")
+    )
+
+    verts: list[tuple[float, float, float]] = []
+    norms: list[tuple[float, float, float]] = []
+    cols: list[tuple[int, int, int, int]] = []
+    tris: list[tuple[int, int, int]] = []
+
+    if kind in ("box", "cube"):
+        raw_sz = spec.get("size", (1.0, 1.0, 1.0))
+        if isinstance(raw_sz, (int, float)):
+            w = h = d = float(raw_sz)
+        else:
+            w, h, d = _vec3(raw_sz, "box size")
+        if "bottom_y" in spec:
+            cy = float(spec["bottom_y"]) + h * 0.5
+        hx, hy, hz = w * 0.5, h * 0.5, d * 0.5
+        x0, x1 = cx - hx, cx + hx
+        y0, y1 = cy - hy, cy + hy
+        z0, z1 = cz - hz, cz + hz
+        # Six outward-facing CCW quads
+        _append_flat_quad(
+            verts,
+            norms,
+            cols,
+            tris,
+            (x0, y1, z1),
+            (x1, y1, z1),
+            (x1, y1, z0),
+            (x0, y1, z0),
+            top_col,
+            top_col,
+            top_col,
+            top_col,
+        )  # +Y
+        _append_flat_quad(
+            verts,
+            norms,
+            cols,
+            tris,
+            (x0, y0, z0),
+            (x1, y0, z0),
+            (x1, y0, z1),
+            (x0, y0, z1),
+            bot_col,
+            bot_col,
+            bot_col,
+            bot_col,
+        )  # -Y
+        _append_flat_quad(
+            verts,
+            norms,
+            cols,
+            tris,
+            (x0, y0, z1),
+            (x1, y0, z1),
+            (x1, y1, z1),
+            (x0, y1, z1),
+            side_col,
+            side_col,
+            top_col,
+            top_col,
+        )  # +Z
+        _append_flat_quad(
+            verts,
+            norms,
+            cols,
+            tris,
+            (x1, y0, z0),
+            (x0, y0, z0),
+            (x0, y1, z0),
+            (x1, y1, z0),
+            side_col,
+            side_col,
+            top_col,
+            top_col,
+        )  # -Z
+        _append_flat_quad(
+            verts,
+            norms,
+            cols,
+            tris,
+            (x1, y0, z1),
+            (x1, y0, z0),
+            (x1, y1, z0),
+            (x1, y1, z1),
+            side_col,
+            side_col,
+            top_col,
+            top_col,
+        )  # +X
+        _append_flat_quad(
+            verts,
+            norms,
+            cols,
+            tris,
+            (x0, y0, z0),
+            (x0, y0, z1),
+            (x0, y1, z1),
+            (x0, y1, z0),
+            side_col,
+            side_col,
+            top_col,
+            top_col,
+        )  # -X
+
+    elif kind in ("platform", "octagon", "disc", "cylinder", "pillar", "cone"):
+        segs = max(3, int(spec.get("segments", 8 if kind in ("platform", "octagon") else 12)))
+        if "radius" in spec:
+            r_top = float(spec.get("radius_top", spec["radius"]))
+            r_bot = float(spec.get("radius_bottom", spec["radius"]))
+        else:
+            r_top = float(spec.get("radius_top", 4.0))
+            r_bot = float(spec.get("radius_bottom", 0.0 if kind == "cone" else r_top))
+        height = float(spec.get("height", spec.get("thickness", 2.0)))
+        if "top_y" in spec:
+            y_top = float(spec["top_y"])
+            y_bot = y_top - height
+        elif "bottom_y" in spec:
+            y_bot = float(spec["bottom_y"])
+            y_top = y_bot + height
+        else:
+            y_top = cy + height * 0.5
+            y_bot = cy - height * 0.5
+        center_col = _parse_rgba(spec.get("center_color"), top_col)
+        edge_col = _parse_rgba(spec.get("edge_color"), top_col)
+        caps = bool(spec.get("caps", True))
+        angle_off = math.radians(float(spec.get("angle_offset", 0.0)))
+
+        top_ring = [
+            (
+                cx + r_top * math.cos(angle_off + 2.0 * math.pi * i / segs),
+                y_top,
+                cz + r_top * math.sin(angle_off + 2.0 * math.pi * i / segs),
+            )
+            for i in range(segs)
+        ]
+        bot_ring = [
+            (
+                cx + r_bot * math.cos(angle_off + 2.0 * math.pi * i / segs),
+                y_bot,
+                cz + r_bot * math.sin(angle_off + 2.0 * math.pi * i / segs),
+            )
+            for i in range(segs)
+        ]
+
+        # Note: cos(t), sin(t) advances CW viewed from +Y (since +X right, +Z down-screen),
+        # so (center, ring[(i+1)%n], ring[i]) produces +Y outward CCW normal!
+        if caps and r_top > 1e-6:
+            c_top = (cx, y_top, cz)
+            for i in range(segs):
+                ni = (i + 1) % segs
+                _append_flat_tri(
+                    verts,
+                    norms,
+                    cols,
+                    tris,
+                    c_top,
+                    top_ring[ni],
+                    top_ring[i],
+                    center_col,
+                    edge_col,
+                    edge_col,
+                )
+        if caps and r_bot > 1e-6:
+            c_bot = (cx, y_bot, cz)
+            for i in range(segs):
+                ni = (i + 1) % segs
+                _append_flat_tri(
+                    verts,
+                    norms,
+                    cols,
+                    tris,
+                    c_bot,
+                    bot_ring[i],
+                    bot_ring[ni],
+                    bot_col,
+                    bot_col,
+                    bot_col,
+                )
+        # Side skirt (CCW outward)
+        for i in range(segs):
+            ni = (i + 1) % segs
+            if r_top <= 1e-6:
+                _append_flat_tri(
+                    verts,
+                    norms,
+                    cols,
+                    tris,
+                    bot_ring[i],
+                    bot_ring[ni],
+                    (cx, y_top, cz),
+                    bot_col,
+                    bot_col,
+                    top_col,
+                )
+            elif r_bot <= 1e-6:
+                _append_flat_tri(
+                    verts,
+                    norms,
+                    cols,
+                    tris,
+                    top_ring[ni],
+                    top_ring[i],
+                    (cx, y_bot, cz),
+                    top_col,
+                    top_col,
+                    bot_col,
+                )
+            else:
+                _append_flat_quad(
+                    verts,
+                    norms,
+                    cols,
+                    tris,
+                    bot_ring[i],
+                    bot_ring[ni],
+                    top_ring[ni],
+                    top_ring[i],
+                    side_col,
+                    side_col,
+                    edge_col,
+                    edge_col,
+                )
+
+    elif kind in ("crystal_spire", "obelisk", "pyramid"):
+        segs = max(3, int(spec.get("segments", 6 if kind == "crystal_spire" else 4)))
+        r = float(spec.get("radius", 6.0))
+        h = float(spec.get("height", 24.0))
+        taper = float(spec.get("taper", 0.55))
+        base_y = float(spec.get("bottom_y", cy))
+        base_h = float(spec.get("base_height", h * 0.28))
+        mid_col = _parse_rgba(spec.get("mid_color"), side_col)
+        y_bot = base_y
+        y_mid = base_y + base_h
+        y_tip = base_y + h
+        r_mid = r * taper
+
+        bot_ring = [
+            (
+                cx + r * math.cos(2.0 * math.pi * i / segs),
+                y_bot,
+                cz + r * math.sin(2.0 * math.pi * i / segs),
+            )
+            for i in range(segs)
+        ]
+        mid_ring = [
+            (
+                cx + r_mid * math.cos(2.0 * math.pi * i / segs),
+                y_mid,
+                cz + r_mid * math.sin(2.0 * math.pi * i / segs),
+            )
+            for i in range(segs)
+        ]
+        tip = (cx, y_tip, cz)
+        c_bot = (cx, y_bot, cz)
+
+        for i in range(segs):
+            ni = (i + 1) % segs
+            _append_flat_quad(
+                verts,
+                norms,
+                cols,
+                tris,
+                bot_ring[i],
+                bot_ring[ni],
+                mid_ring[ni],
+                mid_ring[i],
+                bot_col,
+                bot_col,
+                mid_col,
+                mid_col,
+            )
+            _append_flat_tri(
+                verts, norms, cols, tris, mid_ring[i], mid_ring[ni], tip, mid_col, mid_col, top_col
+            )
+            if kind == "crystal_spire" or bool(spec.get("pointed_bottom", kind == "crystal_spire")):
+                bot_tip = (cx, y_bot - h * 0.35, cz)
+                _append_flat_tri(
+                    verts,
+                    norms,
+                    cols,
+                    tris,
+                    bot_ring[ni],
+                    bot_ring[i],
+                    bot_tip,
+                    bot_col,
+                    bot_col,
+                    top_col,
+                )
+            else:
+                _append_flat_tri(
+                    verts,
+                    norms,
+                    cols,
+                    tris,
+                    c_bot,
+                    bot_ring[i],
+                    bot_ring[ni],
+                    bot_col,
+                    bot_col,
+                    bot_col,
+                )
+
+    elif kind in ("octahedron", "diamond"):
+        r = float(spec.get("radius", 4.0))
+        h = float(spec.get("height", r * 2.4))
+        hy = h * 0.5
+        mid_col = _parse_rgba(spec.get("mid_color"), side_col)
+        ring = [(cx + r, cy, cz), (cx, cy, cz + r), (cx - r, cy, cz), (cx, cy, cz - r)]
+        top = (cx, cy + hy, cz)
+        bot = (cx, cy - hy, cz)
+        for i in range(4):
+            ni = (i + 1) % 4
+            _append_flat_tri(
+                verts, norms, cols, tris, ring[i], ring[ni], top, mid_col, mid_col, top_col
+            )
+            _append_flat_tri(
+                verts, norms, cols, tris, ring[ni], ring[i], bot, mid_col, mid_col, bot_col
+            )
+
+    elif kind == "stairs":
+        w = float(spec.get("width", 8.0))
+        h = float(spec.get("height", 6.0))
+        d = float(spec.get("depth", 12.0))
+        steps = max(1, int(spec.get("steps", 6)))
+        direction = str(spec.get("direction", "+z")).lower()
+        base_y = float(spec.get("bottom_y", cy))
+        step_h = h / steps
+        step_d = d / steps
+        hx = w * 0.5
+        hz0 = cz - d * 0.5
+        for s_idx in range(steps):
+            sy0 = base_y + s_idx * step_h
+            sy1 = sy0 + step_h
+            sz0 = hz0 + s_idx * step_d
+            sz1 = sz0 + step_d
+            box_verts, box_norms, box_cols, box_tris = _build_primitive_geometry(
+                {
+                    "primitive": "box",
+                    "center": (cx, (base_y + sy1) * 0.5, (sz0 + sz1) * 0.5),
+                    "size": (w, sy1 - base_y, step_d),
+                    "top_color": top_col,
+                    "bottom_color": bot_col,
+                    "side_color": side_col,
+                    "color": base_col,
+                }
+            )
+            rot_deg = {"+z": 0.0, "-z": 180.0, "+x": -90.0, "-x": 90.0}.get(direction, 0.0)
+            v_off = len(verts)
+            for bv, bn in zip(box_verts, box_norms, strict=True):
+                if rot_deg:
+                    rel = (bv[0] - cx, bv[1] - base_y, bv[2] - cz)
+                    rx, ry, rz = _rotate_euler_xyz(rel, (0.0, rot_deg, 0.0))
+                    verts.append((rx + cx, ry + base_y, rz + cz))
+                    norms.append(_rotate_euler_xyz(bn, (0.0, rot_deg, 0.0)))
+                else:
+                    verts.append(bv)
+                    norms.append(bn)
+            if box_cols is not None:
+                cols.extend(box_cols)
+            tris.extend((a + v_off, b + v_off, c + v_off) for a, b, c in box_tris)
+        _ = hx
+    else:
+        raise MldError(f"unsupported procedural primitive {kind!r}")
+
+    return verts, norms, (cols if use_colors else None), tris
+
+
+def _parse_json_part(
+    spec: Mapping[str, Any],
+    default_name: str,
+    materials: Mapping[str, MeshMaterial],
+) -> MeshPart:
+    name = str(spec.get("name", default_name))
+    mat = _parse_material(spec.get("material"), materials)
+    collision = str(spec.get("collision", "none")).lower()
+    if collision not in VALID_COLLISION_MODES:
+        raise MldError(f"part {name!r}: invalid collision mode {collision!r}")
+    enc_zone = int(spec.get("encounter_zone", 0))
+    if not (0 <= enc_zone <= 15):
+        raise MldError(f"part {name!r}: encounter_zone must be 0..15, got {enc_zone}")
+
+    translation = _vec3(spec.get("translation", (0.0, 0.0, 0.0)), f"part {name!r} translation")
+    rotation = _vec3(spec.get("rotation", (0.0, 0.0, 0.0)), f"part {name!r} rotation")
+    scale = _vec3(spec.get("scale", (1.0, 1.0, 1.0)), f"part {name!r} scale")
+    visible = bool(spec.get("visible", True))
+
+    if "primitive" in spec:
+        verts, norms, cols, tris = _build_primitive_geometry(spec)
+        uvs = None
+    else:
+        raw_verts = spec.get("vertices")
+        if not isinstance(raw_verts, list) or not raw_verts:
+            raise MldError(f"part {name!r} requires 'vertices' or 'primitive'")
+        verts = [_vec3(v, f"part {name!r} vertex") for v in raw_verts]
+
+        tris = []
+        raw_tris = spec.get("triangles")
+        raw_faces = spec.get("faces")
+        if raw_tris is not None:
+            for tri in raw_tris:
+                tris.extend(_triangulate_face(tri, len(verts)))
+        if raw_faces is not None:
+            for face in raw_faces:
+                tris.extend(_triangulate_face(face, len(verts)))
+        if not tris:
+            raise MldError(f"part {name!r} has no triangles/faces")
+
+        raw_norms = spec.get("normals")
+        if raw_norms is not None:
+            if len(raw_norms) != len(verts):
+                raise MldError(f"part {name!r}: normals count != vertices count")
+            norms = [_normalize(_vec3(n, "normal")) for n in raw_norms]
+        else:
+            norms = _compute_vertex_normals(verts, tris)
+
+        raw_cols = spec.get("colors")
+        if raw_cols is not None:
+            if len(raw_cols) != len(verts):
+                raise MldError(f"part {name!r}: colors count != vertices count")
+            cols = [_parse_rgba(c) for c in raw_cols]
+        elif "color" in spec:
+            c = _parse_rgba(spec["color"])
+            cols = [c] * len(verts)
+        else:
+            cols = None
+
+        raw_uvs = spec.get("uvs")
+        uvs = [(float(u[0]), float(u[1])) for u in raw_uvs] if raw_uvs is not None else None
+
+    return MeshPart(
+        name=name,
+        vertices=verts,
+        triangles=tris,
+        normals=norms,
+        colors=cols,
+        uvs=uvs,
+        material=mat,
+        translation=translation,
+        rotation=rotation,
+        scale=scale,
+        visible=visible,
+        collision=collision,
+        encounter_zone=enc_zone,
+    )
+
+
+def parse_mesh_json(data: Mapping[str, Any], *, base_dir: Path | None = None) -> MeshData:
+    """Parse a declarative ``.mesh.json`` 3D geometry spec into :class:`MeshData`."""
+    _ = base_dir
+    if not isinstance(data, Mapping):
+        raise MldError("mesh JSON spec must be an object")
+    mesh_name = str(data.get("name", "custom_mesh"))
+    materials: dict[str, MeshMaterial] = {}
+    for m_name, m_spec in data.get("materials", {}).items():
+        mat = _parse_material(m_spec)
+        materials[str(m_name)] = MeshMaterial(
+            name=str(m_name),
+            diffuse=mat.diffuse,
+            ambient=mat.ambient,
+            unlit=mat.unlit,
+            double_sided=mat.double_sided,
+            translucent=mat.translucent,
+        )
+
+    raw_parts = data.get("parts")
+    if raw_parts is None:
+        raw_parts = [data]
+    if not isinstance(raw_parts, list) or not raw_parts:
+        raise MldError("mesh JSON spec must contain at least one part")
+
+    parts = [
+        _parse_json_part(p, f"{mesh_name}_part{idx}", materials) for idx, p in enumerate(raw_parts)
+    ]
+    return MeshData(name=mesh_name, parts=parts)
+
+
+def _parse_mtl(mtl_text: str) -> dict[str, MeshMaterial]:
+    mats: dict[str, MeshMaterial] = {}
+    cur_name: str | None = None
+    diffuse = [255, 255, 255, 255]
+    ambient = [255, 255, 255, 255]
+
+    def flush() -> None:
+        if cur_name is None:
+            return
+        alpha = diffuse[3]
+        mats[cur_name] = MeshMaterial(
+            name=cur_name,
+            diffuse=(diffuse[0], diffuse[1], diffuse[2], alpha),
+            ambient=(ambient[0], ambient[1], ambient[2], 255),
+            translucent=alpha < 255,
+        )
+
+    for raw_ln in mtl_text.splitlines():
+        line = raw_ln.split("#", 1)[0].strip()
+        if not line:
+            continue
+        toks = line.split()
+        cmd = toks[0]
+        if cmd == "newmtl" and len(toks) >= 2:
+            flush()
+            cur_name = toks[1]
+            diffuse = [255, 255, 255, 255]
+            ambient = [255, 255, 255, 255]
+        elif cmd == "Kd" and len(toks) >= 4:
+            diffuse[0] = _clamp_u8(float(toks[1]) * 255.0)
+            diffuse[1] = _clamp_u8(float(toks[2]) * 255.0)
+            diffuse[2] = _clamp_u8(float(toks[3]) * 255.0)
+        elif cmd == "Ka" and len(toks) >= 4:
+            ambient[0] = _clamp_u8(float(toks[1]) * 255.0)
+            ambient[1] = _clamp_u8(float(toks[2]) * 255.0)
+            ambient[2] = _clamp_u8(float(toks[3]) * 255.0)
+        elif cmd == "d" and len(toks) >= 2:
+            diffuse[3] = _clamp_u8(float(toks[1]) * 255.0)
+    flush()
+    return mats
+
+
+def parse_obj(
+    text: str,
+    *,
+    base_dir: Path | None = None,
+    mtl_text: str | None = None,
+    name: str = "obj_mesh",
+    default_collision: str = "none",
+    default_encounter_zone: int = 0,
+) -> MeshData:
+    """Parse ASCII Wavefront ``.obj`` text into :class:`MeshData`."""
+    positions: list[tuple[float, float, float]] = []
+    v_colors: list[tuple[int, int, int, int] | None] = []
+    texcoords: list[tuple[float, float]] = []
+    normals: list[tuple[float, float, float]] = []
+    materials: dict[str, MeshMaterial] = _parse_mtl(mtl_text) if mtl_text else {}
+
+    # Track per-(group, material) indexed vertices cleanly
+    groups: list[tuple[str, str, list[list[tuple[int, int | None, int | None]]]]] = []
+    cur_group = name
+    cur_mtl = "default"
+    cur_faces: list[list[tuple[int, int | None, int | None]]] = []
+
+    def commit_group() -> None:
+        if cur_faces:
+            groups.append((cur_group, cur_mtl, list(cur_faces)))
+            cur_faces.clear()
+
+    for raw_ln in text.splitlines():
+        line = raw_ln.split("#", 1)[0].strip()
+        if not line:
+            continue
+        toks = line.split()
+        cmd = toks[0]
+        if cmd == "v" and len(toks) >= 4:
+            positions.append((float(toks[1]), float(toks[2]), float(toks[3])))
+            if len(toks) >= 7:
+                c = _parse_rgba([float(toks[4]), float(toks[5]), float(toks[6])])
+                v_colors.append(c)
+            else:
+                v_colors.append(None)
+        elif cmd == "vt" and len(toks) >= 3:
+            texcoords.append((float(toks[1]), float(toks[2])))
+        elif cmd == "vn" and len(toks) >= 4:
+            normals.append(_normalize((float(toks[1]), float(toks[2]), float(toks[3]))))
+        elif cmd in ("o", "g") and len(toks) >= 2:
+            new_grp = "_".join(toks[1:])
+            if new_grp != cur_group:
+                commit_group()
+                cur_group = new_grp
+        elif cmd == "mtllib" and len(toks) >= 2 and base_dir is not None and mtl_text is None:
+            mtl_path = _resolve_mesh_path(toks[1], base_dir=base_dir)
+            materials.update(_parse_mtl(mtl_path.read_text(encoding="utf-8")))
+        elif cmd == "usemtl" and len(toks) >= 2:
+            new_mtl = toks[1]
+            if new_mtl != cur_mtl:
+                commit_group()
+                cur_mtl = new_mtl
+        elif cmd == "f" and len(toks) >= 4:
+            face: list[tuple[int, int | None, int | None]] = []
+            for corner in toks[1:]:
+                pieces = corner.split("/")
+                vi_raw = int(pieces[0])
+                vi = vi_raw - 1 if vi_raw > 0 else len(positions) + vi_raw
+                if not (0 <= vi < len(positions)):
+                    raise MldError(f"OBJ vertex index {vi_raw} out of bounds")
+                ti: int | None = None
+                ni: int | None = None
+                if len(pieces) >= 2 and pieces[1]:
+                    ti_raw = int(pieces[1])
+                    ti = ti_raw - 1 if ti_raw > 0 else len(texcoords) + ti_raw
+                    if not (0 <= ti < len(texcoords)):
+                        raise MldError(f"OBJ texcoord index {ti_raw} out of bounds")
+                if len(pieces) >= 3 and pieces[2]:
+                    ni_raw = int(pieces[2])
+                    ni = ni_raw - 1 if ni_raw > 0 else len(normals) + ni_raw
+                    if not (0 <= ni < len(normals)):
+                        raise MldError(f"OBJ normal index {ni_raw} out of bounds")
+                face.append((vi, ti, ni))
+            cur_faces.append(face)
+    commit_group()
+
+    if not groups:
+        raise MldError(f"OBJ {name!r} contains no faces")
+
+    parts: list[MeshPart] = []
+    for g_idx, (grp_name, mtl_name, faces) in enumerate(groups):
+        vmap: dict[tuple[int, int | None, int | None], int] = {}
+        p_verts: list[tuple[float, float, float]] = []
+        p_norms: list[tuple[float, float, float]] = []
+        p_uvs: list[tuple[float, float]] = []
+        p_cols: list[tuple[int, int, int, int]] = []
+        has_all_norms = True
+        has_any_uv = False
+        has_any_col = False
+        p_tris: list[tuple[int, int, int]] = []
+
+        for face in faces:
+            loop_idxs: list[int] = []
+            for key in face:
+                if key not in vmap:
+                    vi, ti, ni = key
+                    vmap[key] = len(p_verts)
+                    p_verts.append(positions[vi])
+                    if ni is not None:
+                        p_norms.append(normals[ni])
+                    else:
+                        has_all_norms = False
+                    if ti is not None:
+                        has_any_uv = True
+                        p_uvs.append(texcoords[ti])
+                    else:
+                        p_uvs.append((0.0, 0.0))
+                    if v_colors[vi] is not None:
+                        has_any_col = True
+                        p_cols.append(v_colors[vi] or (255, 255, 255, 255))
+                    else:
+                        p_cols.append((255, 255, 255, 255))
+                loop_idxs.append(vmap[key])
+            p_tris.extend(_triangulate_face(loop_idxs, len(p_verts)))
+
+        if not has_all_norms:
+            p_norms = _compute_vertex_normals(p_verts, p_tris)
+        mat = materials.get(mtl_name, MeshMaterial(name=mtl_name))
+        parts.append(
+            MeshPart(
+                name=f"{grp_name}_{g_idx}" if len(groups) > 1 else grp_name,
+                vertices=p_verts,
+                triangles=p_tris,
+                normals=p_norms,
+                colors=p_cols if has_any_col else None,
+                uvs=p_uvs if has_any_uv else None,
+                material=mat,
+                collision=default_collision,
+                encounter_zone=default_encounter_zone,
+            )
+        )
+    return MeshData(name=name, parts=parts)
+
+
+def _read_gltf_buffer(buf_spec: Mapping[str, Any], *, base_dir: Path | None) -> bytes:
+    uri = buf_spec.get("uri")
+    if not isinstance(uri, str) or not uri:
+        raise MldError("glTF buffer requires a non-empty 'uri'")
+    if uri.startswith("data:"):
+        m = re.match(r"^data:[^;,]+(?:;[^;,]+)*;base64,(.*)$", uri, re.DOTALL)
+        if not m:
+            raise MldError("only base64 glTF data URIs are supported")
+        return base64.b64decode(m.group(1))
+    if base_dir is None:
+        raise MldError(f"cannot resolve external glTF buffer {uri!r} without base_dir")
+    return _resolve_mesh_path(uri, base_dir=base_dir).read_bytes()
+
+
+def _read_gltf_accessor(
+    doc: Mapping[str, Any],
+    buffers: Sequence[bytes],
+    accessor_idx: int,
+) -> list[tuple[float, ...]]:
+    acc = doc["accessors"][accessor_idx]
+    bv = doc["bufferViews"][int(acc["bufferView"])]
+    buf = buffers[int(bv["buffer"])]
+    base_off = int(bv.get("byteOffset", 0)) + int(acc.get("byteOffset", 0))
+    count = int(acc["count"])
+    comp_type = int(acc["componentType"])
+    acc_type = str(acc["type"])
+    num_comps = {"SCALAR": 1, "VEC2": 2, "VEC3": 3, "VEC4": 4}[acc_type]
+    fmt_map = {
+        5120: ("b", 1),
+        5121: ("B", 1),
+        5122: ("h", 2),
+        5123: ("H", 2),
+        5125: ("I", 4),
+        5126: ("f", 4),
+    }
+    if comp_type not in fmt_map:
+        raise MldError(f"unsupported glTF accessor componentType {comp_type}")
+    ch, csize = fmt_map[comp_type]
+    stride = int(bv.get("byteStride") or (csize * num_comps))
+    norm = bool(acc.get("normalized", False))
+    denom = {5120: 127.0, 5121: 255.0, 5122: 32767.0, 5123: 65535.0}.get(comp_type, 1.0)
+    out: list[tuple[float, ...]] = []
+    for k in range(count):
+        off = base_off + k * stride
+        vals = struct.unpack_from(f"<{num_comps}{ch}", buf, off)
+        if norm and comp_type != 5126:
+            out.append(tuple(max(0.0, float(v) / denom) for v in vals))
+        else:
+            out.append(tuple(float(v) for v in vals))
+    return out
+
+
+def parse_gltf(
+    data: Mapping[str, Any],
+    *,
+    base_dir: Path | None = None,
+    name: str = "gltf_mesh",
+    default_collision: str = "none",
+    default_encounter_zone: int = 0,
+) -> MeshData:
+    """Parse ASCII ``.gltf`` JSON (with data-URI or relative buffers) into :class:`MeshData`."""
+    if not isinstance(data, Mapping) or "meshes" not in data or "accessors" not in data:
+        raise MldError("invalid glTF JSON: missing 'meshes' or 'accessors'")
+    raw_buffers = [_read_gltf_buffer(b, base_dir=base_dir) for b in data.get("buffers", [])]
+    parts: list[MeshPart] = []
+
+    raw_mats = data.get("materials", [])
+    parsed_mats: list[MeshMaterial] = []
+    for idx, gm in enumerate(raw_mats):
+        pbr = gm.get("pbrMetallicRoughness", {})
+        bcf = pbr.get("baseColorFactor", [1.0, 1.0, 1.0, 1.0])
+        rgba = tuple(_clamp_u8(float(c) * 255.0) for c in bcf[:4])
+        alpha_mode = str(gm.get("alphaMode", "OPAQUE")).upper()
+        parsed_mats.append(
+            MeshMaterial(
+                name=str(gm.get("name", f"mat_{idx}")),
+                diffuse=(rgba[0], rgba[1], rgba[2], rgba[3]),
+                ambient=(255, 255, 255, 255),
+                double_sided=bool(gm.get("doubleSided", False)),
+                translucent=(alpha_mode == "BLEND" or rgba[3] < 255),
+            )
+        )
+
+    def emit_mesh(
+        mesh_idx: int,
+        label: str,
+        trans: tuple[float, float, float],
+        scl: tuple[float, float, float],
+    ) -> None:
+        gm = data["meshes"][mesh_idx]
+        for p_idx, prim in enumerate(gm.get("primitives", [])):
+            attrs = prim["attributes"]
+            if "POSITION" not in attrs:
+                continue
+            pos_rows = _read_gltf_accessor(data, raw_buffers, int(attrs["POSITION"]))
+            verts = [(r[0], r[1], r[2]) for r in pos_rows]
+            if "indices" in prim:
+                idx_rows = _read_gltf_accessor(data, raw_buffers, int(prim["indices"]))
+                raw_idx = [int(r[0]) for r in idx_rows]
+            else:
+                raw_idx = list(range(len(verts)))
+            if len(raw_idx) % 3 != 0:
+                raise MldError(f"glTF primitive index count {len(raw_idx)} is not divisible by 3")
+            tris = [(raw_idx[k], raw_idx[k + 1], raw_idx[k + 2]) for k in range(0, len(raw_idx), 3)]
+            if "NORMAL" in attrs:
+                n_rows = _read_gltf_accessor(data, raw_buffers, int(attrs["NORMAL"]))
+                norms = [_normalize((r[0], r[1], r[2])) for r in n_rows]
+            else:
+                norms = _compute_vertex_normals(verts, tris)
+            cols = None
+            if "COLOR_0" in attrs:
+                c_rows = _read_gltf_accessor(data, raw_buffers, int(attrs["COLOR_0"]))
+                cols = []
+                for cr in c_rows:
+                    scale_c = 255.0 if max(cr) <= 1.0 else 1.0
+                    r_b = _clamp_u8(cr[0] * scale_c)
+                    g_b = _clamp_u8(cr[1] * scale_c)
+                    b_b = _clamp_u8(cr[2] * scale_c)
+                    a_b = _clamp_u8(cr[3] * scale_c) if len(cr) >= 4 else 255
+                    cols.append((r_b, g_b, b_b, a_b))
+            uvs = None
+            if "TEXCOORD_0" in attrs:
+                uv_rows = _read_gltf_accessor(data, raw_buffers, int(attrs["TEXCOORD_0"]))
+                uvs = [(r[0], r[1]) for r in uv_rows]
+            mat_idx = prim.get("material")
+            mat = parsed_mats[int(mat_idx)] if mat_idx is not None else MeshMaterial()
+            parts.append(
+                MeshPart(
+                    name=f"{label}_{p_idx}",
+                    vertices=verts,
+                    triangles=tris,
+                    normals=norms,
+                    colors=cols,
+                    uvs=uvs,
+                    material=mat,
+                    translation=trans,
+                    scale=scl,
+                    collision=default_collision,
+                    encounter_zone=default_encounter_zone,
+                )
+            )
+
+    nodes = data.get("nodes", [])
+    if nodes:
+        for n_idx, node in enumerate(nodes):
+            if "mesh" in node:
+                tr = _vec3(node.get("translation", (0.0, 0.0, 0.0)), "node.translation")
+                sc = _vec3(node.get("scale", (1.0, 1.0, 1.0)), "node.scale")
+                emit_mesh(int(node["mesh"]), str(node.get("name", f"node_{n_idx}")), tr, sc)
+    else:
+        for m_idx in range(len(data["meshes"])):
+            emit_mesh(m_idx, f"{name}_{m_idx}", (0.0, 0.0, 0.0), (1.0, 1.0, 1.0))
+
+    if not parts:
+        raise MldError(f"glTF {name!r} produced zero drawable primitives")
+    return MeshData(name=name, parts=parts)
+
+
+def load_mesh(src: Any, *, base_dir: Path | None = None) -> MeshData:
+    """Load :class:`MeshData` from a ``.mesh.json``, ``.obj``, ``.gltf``, dict, or object."""
+    if isinstance(src, MeshData):
+        return src
+    if isinstance(src, Mapping):
+        if "meshes" in src and "accessors" in src:
+            return parse_gltf(src, base_dir=base_dir, name=str(src.get("name", "gltf_mesh")))
+        return parse_mesh_json(src, base_dir=base_dir)
+    if isinstance(src, (str, Path)):
+        raw_str = str(src)
+        if "\n" not in raw_str and not raw_str.lstrip().startswith("{"):
+            path = _resolve_mesh_path(raw_str, base_dir=base_dir)
+            text = path.read_text(encoding="utf-8")
+            low = path.name.lower()
+            eff_base = path.parent if base_dir is None else base_dir
+            if low.endswith(".gltf"):
+                return parse_gltf(json.loads(text), base_dir=eff_base, name=path.stem)
+            if low.endswith(".json"):
+                doc = json.loads(text)
+                return parse_mesh_json(doc, base_dir=eff_base)
+            return parse_obj(text, base_dir=eff_base, name=path.stem)
+        stripped = raw_str.lstrip()
+        if stripped.startswith("{"):
+            doc = json.loads(stripped)
+            return load_mesh(doc, base_dir=base_dir)
+        return parse_obj(raw_str, base_dir=base_dir)
+    raise MldError(f"unsupported mesh source {type(src).__name__}")
+
+
+def _encode_njcm_vlist(
+    verts: Sequence[tuple[float, float, float]],
+    norms: Sequence[tuple[float, float, float]],
+    cols: Sequence[tuple[int, int, int, int]] | None,
+) -> bytes:
+    """Encode Ninja Chunk vlist (0x2A with RGBA8 vertex color or 0x29 normals-only)."""
+    if len(verts) != len(norms):
+        raise MldError("vertex and normal array length mismatch")
+    if cols is not None and len(cols) != len(verts):
+        raise MldError("vertex and color array length mismatch")
+
+    buf = bytearray()
+    chunk_type = 0x002A if cols is not None else 0x0029
+    words_per_vert = 7 if cols is not None else 6
+    max_per_chunk = min(len(verts), (0xFFFF - 1) // words_per_vert)
+    base = 0
+    while base < len(verts):
+        cnt = min(max_per_chunk, len(verts) - base)
+        word_count = 1 + cnt * words_per_vert
+        buf.extend(struct.pack(">4H", word_count, chunk_type, cnt, 0))
+        for k in range(base, base + cnt):
+            x, y, z = verts[k]
+            nx, ny, nz = norms[k]
+            if cols is not None:
+                r, g, b, a = cols[k]
+                buf.extend(struct.pack(">6f4B", x, y, z, nx, ny, nz, r, g, b, a))
+            else:
+                buf.extend(struct.pack(">6f", x, y, z, nx, ny, nz))
+        base += cnt
+    buf.extend(struct.pack(">I", 0x000000FF))
+    return bytes(buf)
+
+
+def _encode_njcm_plist(part: MeshPart) -> bytes:
+    """Encode untextured Ninja Chunk plist (0x13 material + 0x40 strips + 0x00FF)."""
+    buf = bytearray()
+    mat = part.material
+    blend = 0x25 if mat.translucent else 0x08  # (SRC_ALPHA,INV_SRC_ALPHA) vs (ONE,ZERO)
+    buf.extend(struct.pack(">2H", (blend << 8) | 0x13, 4))
+    # If vertex colors carry per-vertex shading (0x2A), material diffuse/ambient stay neutral white
+    diff = (255, 255, 255, 255) if part.colors is not None else mat.diffuse
+    amb = (255, 255, 255, 255) if part.colors is not None else mat.ambient
+    buf.extend(struct.pack(">4B4B", *diff, *amb))
+
+    tris = list(part.triangles)
+    if mat.double_sided:
+        tris.extend((i0, i2, i1) for i0, i1, i2 in part.triangles)
+
+    # Emit -3 (0xFFFD) per CCW triangle in chunk batches respecting u16 limits.
+    fst = 0x02  # IgnoreSpecular for crisp vertex/material lighting
+    if mat.unlit:
+        fst |= 0x01
+    if mat.translucent or (part.colors is not None and any(c[3] < 255 for c in part.colors)):
+        fst |= 0x08
+
+    max_tris_per_chunk = 3500
+    pos = 0
+    while pos < len(tris):
+        batch = tris[pos : pos + max_tris_per_chunk]
+        # 1 u16 strip_count + 4 u16 per -3 tri = 1 + 4*N halfwords
+        len_hw = 1 + 4 * len(batch)
+        buf.extend(struct.pack(">3H", (fst << 8) | 0x40, len_hw, len(batch)))
+        for i0, i1, i2 in batch:
+            buf.extend(struct.pack(">h3H", -3, i0, i1, i2))
+        pos += len(batch)
+
+    buf.extend(struct.pack(">H", 0x00FF))
+    if len(buf) % 4 != 0:
+        buf.extend(b"\x00" * (4 - (len(buf) % 4)))
+    return bytes(buf)
+
+
+def build_njcm_model(
+    mesh: MeshData | Mapping[str, Any] | str | Path, *, base_dir: Path | None = None
+) -> bytes:
+    """Compile a textureless visual :class:`MeshData` into a 32-byte-aligned NJCM chunk."""
+    m = load_mesh(mesh, base_dir=base_dir)
+    visible_parts = [p for p in m.parts if p.visible]
+    if not visible_parts:
+        raise MldError(f"mesh {m.name!r} has no visible parts for NJCM")
+
+    # Layout inside NJCM body (relative to body start after 'NJCM'+u32):
+    #   root NJS_CNK_OBJECT (0x34) -> part[0..k-1] NJS_CNK_OBJECT chain (0x34 each)
+    #   -> k * NJS_CNK_MODEL (0x18 each) -> k * (vlist + plist)
+    n = len(visible_parts)
+    root_off = 0x00
+    parts_off = 0x34
+    models_off = parts_off + n * 0x34
+    data_cursor = models_off + n * 0x18
+
+    part_blobs: list[tuple[int, int, bytes, bytes, tuple[float, float, float], float]] = []
+    for part in visible_parts:
+        verts = part.vertices
+        norms = (
+            part.normals
+            if part.normals is not None
+            else _compute_vertex_normals(verts, part.triangles)
+        )
+        cols = part.colors
+        # Compute local bounding sphere
+        cx = sum(v[0] for v in verts) / len(verts)
+        cy = sum(v[1] for v in verts) / len(verts)
+        cz = sum(v[2] for v in verts) / len(verts)
+        radius = max(
+            math.sqrt((v[0] - cx) ** 2 + (v[1] - cy) ** 2 + (v[2] - cz) ** 2) for v in verts
+        )
+        vlist = _encode_njcm_vlist(verts, norms, cols)
+        plist = _encode_njcm_plist(part)
+        v_off = data_cursor
+        p_off = v_off + len(vlist)
+        data_cursor = p_off + len(plist)
+        part_blobs.append((v_off, p_off, vlist, plist, (cx, cy, cz), max(radius, 0.1)))
+
+    body = bytearray()
+    pof0_sites: list[int] = []
+
+    # Root node (0x0F: hidden container pointing child to parts_off)
+    body.extend(
+        struct.pack(
+            ">2I3f3i3f2I",
+            0x0000000F,
+            0,
+            0.0,
+            0.0,
+            0.0,
+            0,
+            0,
+            0,
+            1.0,
+            1.0,
+            1.0,
+            parts_off,
+            0,
+        )
+    )
+    pof0_sites.append(root_off + 0x2C)
+
+    for idx, part in enumerate(visible_parts):
+        p_off = parts_off + idx * 0x34
+        m_off = models_off + idx * 0x18
+        sib_off = parts_off + (idx + 1) * 0x34 if idx + 1 < n else 0
+        tx, ty, tz = part.translation
+        rx, ry, rz = (_bams_deg(a) for a in part.rotation)
+        sx, sy, sz = part.scale
+        evalflags = 0x00000010  # NJD_EVAL_BREAK on leaf/part
+        if tx == 0.0 and ty == 0.0 and tz == 0.0:
+            evalflags |= 0x01
+        if rx == 0 and ry == 0 and rz == 0:
+            evalflags |= 0x02
+        if sx == 1.0 and sy == 1.0 and sz == 1.0:
+            evalflags |= 0x04
+        body.extend(
+            struct.pack(
+                ">2I3f3i3f2I",
+                evalflags,
+                m_off,
+                tx,
+                ty,
+                tz,
+                rx,
+                ry,
+                rz,
+                sx,
+                sy,
+                sz,
+                0,
+                sib_off,
+            )
+        )
+        pof0_sites.append(p_off + 0x04)
+        if sib_off:
+            pof0_sites.append(p_off + 0x30)
+
+    for idx, (v_off, p_off, _vl, _pl, (cx, cy, cz), radius) in enumerate(part_blobs):
+        m_off = models_off + idx * 0x18
+        body.extend(struct.pack(">2I4f", v_off, p_off, cx, cy, cz, radius))
+        pof0_sites.append(m_off + 0x00)
+        pof0_sites.append(m_off + 0x04)
+
+    for _v_off, _p_off, vlist, plist, _ctr, _rad in part_blobs:
+        body.extend(vlist)
+        body.extend(plist)
+
+    pof0_sites.sort()
+    pof0_payload = _encode_pof0(pof0_sites)
+    pof0_chunk = b"POF0" + struct.pack(">I", len(pof0_payload)) + pof0_payload
+    njcm_chunk = b"NJCM" + struct.pack(">I", len(body)) + bytes(body) + pof0_chunk
+
+    unpadded_total = 16 + len(njcm_chunk)
+    total_size = _align_up(unpadded_total, ALIGN_BYTES)
+    wrapper = struct.pack(">4I", 0x10, total_size, 0, 0)
+    return wrapper + njcm_chunk + b"\x00" * (total_size - unpadded_total)
+
+
+def _decode_pof0(payload: bytes) -> list[int]:
+    """Decode big-endian POF0 relocation offsets relative to chunk body base."""
+    out: list[int] = []
+    pos = 0
+    cur = 0
+    while pos < len(payload):
+        b0 = payload[pos]
+        tag = b0 & 0xC0
+        if tag == 0x00:
+            break
+        if tag == 0x40:
+            diff = b0 & 0x3F
+            pos += 1
+        elif tag == 0x80:
+            val = struct.unpack_from(">H", payload, pos)[0]
+            diff = val & 0x3FFF
+            pos += 2
+        else:
+            val = struct.unpack_from(">I", payload, pos)[0]
+            diff = val & 0x3FFFFFFF
+            pos += 4
+        cur += diff * 4
+        out.append(cur)
+    return out
+
+
+def inspect_njcm(data: bytes, offset: int = 0) -> dict[str, Any]:
+    """Parse and summarize a wrapped ``NJCM`` chunk starting at ``offset``."""
+    hdr_off, total_sz, _u2, _u3 = struct.unpack_from(">4I", data, offset)
+    njcm_off = offset + hdr_off
+    magic = data[njcm_off : njcm_off + 4]
+    if magic != b"NJCM":
+        raise MldError(f"expected NJCM at 0x{njcm_off:x}, got {magic!r}")
+    body_sz = struct.unpack_from(">I", data, njcm_off + 4)[0]
+    body_start = njcm_off + 8
+    body = data[body_start : body_start + body_sz]
+    pof0_off = body_start + body_sz
+    pof0_offsets: list[int] = []
+    if pof0_off + 8 <= len(data) and data[pof0_off : pof0_off + 4] == b"POF0":
+        pof0_sz = struct.unpack_from(">I", data, pof0_off + 4)[0]
+        pof0_offsets = _decode_pof0(data[pof0_off + 8 : pof0_off + 8 + pof0_sz])
+
+    visited: set[int] = set()
+    nodes: list[dict[str, Any]] = []
+    total_verts = 0
+
+    def walk(node_off: int) -> None:
+        nonlocal total_verts
+        if node_off in visited or node_off + 0x34 > len(body):
+            return
+        visited.add(node_off)
+        evalflags, model_off = struct.unpack_from(">2I", body, node_off)
+        pos = struct.unpack_from(">3f", body, node_off + 0x08)
+        child_off, sib_off = struct.unpack_from(">2I", body, node_off + 0x2C)
+        model_info: dict[str, Any] | None = None
+        if model_off:
+            vlist_off, plist_off, cx, cy, cz, rad = struct.unpack_from(">2I4f", body, model_off)
+            vcnt = 0
+            vtypes: list[int] = []
+            vp = vlist_off
+            while vp + 4 <= len(body):
+                wcnt, vt = struct.unpack_from(">2H", body, vp)
+                if (vt & 0xFF) == 0xFF:
+                    break
+                cnt = struct.unpack_from(">H", body, vp + 4)[0]
+                vcnt += cnt
+                vtypes.append(vt & 0xFF)
+                vp += 4 + wcnt * 4
+            total_verts += vcnt
+            model_info = {
+                "vlist_off": vlist_off,
+                "plist_off": plist_off,
+                "center": (cx, cy, cz),
+                "radius": rad,
+                "vertex_count": vcnt,
+                "vertex_types": vtypes,
+            }
+        nodes.append(
+            {
+                "offset": node_off,
+                "evalflags": evalflags,
+                "hidden": bool(evalflags & 0x08),
+                "position": pos,
+                "model": model_info,
+            }
+        )
+        if child_off:
+            walk(child_off)
+        if sib_off:
+            walk(sib_off)
+
+    walk(0)
+    return {
+        "total_size": total_sz,
+        "body_size": body_sz,
+        "node_count": len(nodes),
+        "total_vertices": total_verts,
+        "pof0_offsets": pof0_offsets,
+        "nodes": nodes,
+    }
+
+
+def build_grnd_chunk(
+    mesh: MeshData | Mapping[str, Any] | str | Path,
+    *,
+    base_dir: Path | None = None,
+    cell_size: float = 16.0,
+    margin: float = 16.0,
+) -> bytes:
+    """Compile walkable floor and wall triangles of ``mesh`` into a ``GRND`` chunk."""
+    m = load_mesh(mesh, base_dir=base_dir)
+    csize = max(1, int(round(cell_size)))
+
+    pool_verts: list[tuple[float, float, float]] = []
+    # list of (v0, v1, v2, attr)
+    grnd_tris: list[tuple[int, int, int, int]] = []
+
+    for part in m.parts:
+        mode = part.collision.lower()
+        if mode == "none":
+            continue
+        if mode not in VALID_COLLISION_MODES:
+            raise MldError(f"invalid collision mode {part.collision!r}")
+
+        t_verts = [
+            _transform_point(v, part.translation, part.rotation, part.scale) for v in part.vertices
+        ]
+        zone = part.encounter_zone & 0x0F
+
+        for i0, i1, i2 in part.triangles:
+            p0, p1, p2 = t_verts[i0], t_verts[i1], t_verts[i2]
+            n = _normalize(_cross(p0, p1, p2), fallback=(0.0, 0.0, 0.0))
+            if n == (0.0, 0.0, 0.0):
+                continue
+            ny = n[1]
+            is_wall = abs(ny) < 0.5
+            is_floor_surface = abs(ny) >= 0.5
+
+            # Keep upper walkable triangles and orient normal +Y so player stands above it;
+            # skip downward underside faces (ny < 0.25) so floor thickness doesn't invert.
+            skip_floor = mode == "floor" and (not is_floor_surface or ny < 0.25)
+            skip_wall = mode == "wall" and not is_wall
+            skip_both = mode == "both" and is_floor_surface and ny < 0.25
+            if skip_floor or skip_wall or skip_both:
+                continue
+
+            a0, a1, a2 = p0, p1, p2
+            # Guarantee non-negative attr & positive +Y winding on floor surfaces.
+            if not is_wall and _cross(a0, a1, a2)[1] < 0.0:
+                a1, a2 = a2, a1
+
+            b_idx = len(pool_verts)
+            pool_verts.extend((a0, a1, a2))
+            grnd_tris.append((b_idx, b_idx + 1, b_idx + 2, zone))
+
+    if not grnd_tris:
+        raise MldError(f"mesh {m.name!r} produced zero collision triangles")
+
+    min_x = math.floor(min(v[0] for v in pool_verts) - margin)
+    max_x = math.ceil(max(v[0] for v in pool_verts) + margin)
+    min_z = math.floor(min(v[2] for v in pool_verts) - margin)
+    max_z = math.ceil(max(v[2] for v in pool_verts) + margin)
+
+    nx = max(1, int(math.ceil((max_x - min_x) / csize)))
+    nz = max(1, int(math.ceil((max_z - min_z) / csize)))
+    cell_count = nx * nz
+    buckets: list[list[int]] = [[] for _ in range(cell_count)]
+
+    for t_idx, (i0, i1, i2, _attr) in enumerate(grnd_tris):
+        xs = (pool_verts[i0][0], pool_verts[i1][0], pool_verts[i2][0])
+        zs = (pool_verts[i0][2], pool_verts[i1][2], pool_verts[i2][2])
+        gx0 = max(0, min(nx - 1, int(math.floor((min(xs) - min_x) / csize))))
+        gx1 = max(0, min(nx - 1, int(math.floor((max(xs) - min_x) / csize))))
+        gz0 = max(0, min(nz - 1, int(math.floor((min(zs) - min_z) / csize))))
+        gz1 = max(0, min(nz - 1, int(math.floor((max(zs) - min_z) / csize))))
+        for gz in range(gz0, gz1 + 1):
+            row = gz * nx
+            for gx in range(gx0, gx1 + 1):
+                buckets[row + gx].append(t_idx)
+
+    # GRND body layout (relative to body_start = GRND_base + 16, where +8..+16 are 8 zero bytes):
+    #   gn (0x1C bytes at body_off=0): groups_rel, cells_rel, min_x, min_z, nx, nz, cell_w, cell_d, group_count, cell_count
+    #   groups (1 * 0x18 = 0x18 bytes)
+    #   cells (cell_count * 8 bytes)
+    #   refs (for each non-empty cell: len(bucket) * 4 bytes >2H(0, tri_idx*3))
+    #   vertices (len(pool_verts) * 12 bytes >3f)
+    #   tris (len(grnd_tris) * 12 bytes >6H)
+    gn_size = 0x1C
+    group_size = 0x18
+    groups_off = gn_size
+    cells_off = groups_off + group_size
+    refs_off = cells_off + cell_count * 8
+
+    refs_buf = bytearray()
+    cells_buf = bytearray()
+    for cell_idx, bucket in enumerate(buckets):
+        cell_off = cells_off + cell_idx * 8
+        if bucket:
+            ref_abs = refs_off + len(refs_buf)
+            rel_from_cell_p4 = ref_abs - (cell_off + 4)
+            cells_buf.extend(struct.pack(">iI", len(bucket), rel_from_cell_p4))
+            for t_idx in bucket:
+                refs_buf.extend(struct.pack(">2H", 0, t_idx * 3))
+        else:
+            cells_buf.extend(struct.pack(">iI", 0, 0))
+
+    verts_off = refs_off + len(refs_buf)
+    verts_buf = bytearray()
+    for vx, vy, vz in pool_verts:
+        verts_buf.extend(struct.pack(">3f", vx, vy, vz))
+
+    tris_off = verts_off + len(verts_buf)
+    tris_buf = bytearray()
+    for i0, i1, i2, attr in grnd_tris:
+        tris_buf.extend(struct.pack(">6H", i0 * 3, 0, i1 * 3, 0, i2 * 3, attr & 0x7FFF))
+
+    # Build gn header & Group[0] (note relative offsets: groups_rel rel to gn+0, cells_rel rel to gn+4)
+    gn_buf = struct.pack(
+        ">2I2f6h",
+        groups_off - 0x00,
+        cells_off - 0x04,
+        float(min_x),
+        float(min_z),
+        nx,
+        nz,
+        csize,
+        csize,
+        1,
+        cell_count,
+    )
+    grp_buf = struct.pack(
+        ">3f3I",
+        0.0,
+        0.0,
+        0.0,
+        verts_off - (groups_off + 0x0C),
+        tris_off - (groups_off + 0x10),
+        0,
+    )
+
+    body = (
+        gn_buf + grp_buf + bytes(cells_buf) + bytes(refs_buf) + bytes(verts_buf) + bytes(tris_buf)
+    )
+    chunk_len = 8 + len(body)
+    raw = b"GRND" + struct.pack(">I", chunk_len) + (b"\x00" * 8) + body
+    padded_len = _align_up(len(raw), ALIGN_BYTES)
+    return raw + b"\x00" * (padded_len - len(raw))
+
+
+def inspect_grnd(data: bytes, offset: int = 0) -> dict[str, Any]:
+    """Parse and summarize a ``GRND`` collision chunk starting at ``offset``."""
+    magic = data[offset : offset + 4]
+    if magic != b"GRND":
+        raise MldError(f"expected GRND at 0x{offset:x}, got {magic!r}")
+    chunk_len = struct.unpack_from(">I", data, offset + 4)[0]
+    gn = offset + 16
+    grp_rel, cells_rel, min_x, min_z, nx, nz, cw, cd, gc, cc = struct.unpack_from(
+        ">2I2f6h", data, gn
+    )
+    grp_base = gn + grp_rel
+    cells_base = gn + 4 + cells_rel
+
+    non_empty = 0
+    tri_refs: set[tuple[int, int]] = set()
+    zones: set[int] = set()
+    for idx in range(cc):
+        c_off = cells_base + idx * 8
+        cnt, rrel = struct.unpack_from(">iI", data, c_off)
+        if cnt > 0:
+            non_empty += 1
+            r_base = c_off + 4 + rrel
+            for k in range(cnt):
+                gi, ti = struct.unpack_from(">2H", data, r_base + k * 4)
+                tri_refs.add((gi, ti))
+                g_off = grp_base + gi * 0x18
+                _vrel, trel, _ = struct.unpack_from(">3I", data, g_off + 0x0C)
+                t_off = g_off + 0x10 + trel + ti * 4
+                attr = struct.unpack_from(">H", data, t_off + 10)[0]
+                zones.add(attr & 0x0F)
+
+    return {
+        "chunk_length": chunk_len,
+        "min_x": min_x,
+        "min_z": min_z,
+        "nx": nx,
+        "nz": nz,
+        "cell_width": cw,
+        "cell_depth": cd,
+        "group_count": gc,
+        "cell_count": cc,
+        "non_empty_cells": non_empty,
+        "unique_tri_refs": len(tri_refs),
+        "encounter_zones": sorted(zones),
+    }
+
+
+def _append_model_chunk(model_buf: bytearray, chunk: bytes) -> int:
+    pad = _align_up(len(model_buf), ALIGN_BYTES) - len(model_buf)
+    if pad:
+        model_buf.extend(b"\x00" * pad)
+    rel = len(model_buf)
+    model_buf.extend(chunk)
+    return rel
+
+
+def build_mld(spec: Mapping[str, Any], *, base_dir: Path | None = None) -> MldFile:
+    """Compile a standalone ``NMLD`` container from scratch with zero base disc file."""
+    if not isinstance(spec, Mapping):
+        raise MldError("build_mld spec must be a JSON object")
+
+    model_buf = bytearray()
+    hv_cache: dict[tuple[float, float, float], int] = {}
+    objects: list[MldObject] = []
+    seen_non_zero_ids: set[int] = set()
+
+    def register_id(obj_id: int) -> None:
+        if obj_id != 0:
+            if obj_id in seen_non_zero_ids:
+                raise MldConflictError(f"build_mld defines duplicate object id={obj_id}")
+            seen_non_zero_ids.add(obj_id)
+
+    has_mesh = "mesh" in spec and spec["mesh"] is not None
+    ground_idx: int | None = None
+    ground_grnd_rel: int | None = None
+    wall_indices: list[int] = []
+
+    if has_mesh:
+        mesh_data = load_mesh(spec["mesh"], base_dir=base_dir)
+        has_col = any(p.collision != "none" for p in mesh_data.parts)
+        has_vis = any(p.visible for p in mesh_data.parts)
+
+        if has_col or spec.get("ground") is not None:
+            ground_spec = spec.get("ground") or {}
+            ground_id = int(ground_spec.get("id", 0)) & 0xFFFF
+            register_id(ground_id)
+            if has_col:
+                grnd_bytes = build_grnd_chunk(
+                    mesh_data,
+                    cell_size=float(ground_spec.get("cell_size", 16.0)),
+                    margin=float(ground_spec.get("margin", 16.0)),
+                )
+                ground_grnd_rel = _append_model_chunk(model_buf, grnd_bytes)
+            ground_idx = len(objects)
+            objects.append(
+                MldObject(
+                    index=ground_idx,
+                    id=ground_id,
+                    name=str(ground_spec.get("name", "ground")),
+                    position=_vec3(ground_spec.get("position", (0.0, 0.0, 0.0)), "ground.position"),
+                    rotation=_vec3(ground_spec.get("rotation", (0.0, 0.0, 0.0)), "ground.rotation"),
+                    scale=_vec3(ground_spec.get("scale", (1.0, 1.0, 1.0)), "ground.scale"),
+                    params=[int(v) & 0xFFFFFFFF for v in ground_spec.get("params", [])],
+                    models=[None],
+                    motions=[ground_grnd_rel] if ground_grnd_rel is not None else [None],
+                    texlists=[None],
+                )
+            )
+
+        if has_vis:
+            vis_spec = spec.get("visual_object") or {}
+            vis_id = int(vis_spec.get("id", 1001)) & 0xFFFF
+            register_id(vis_id)
+            njcm_bytes = build_njcm_model(mesh_data)
+            njcm_rel = _append_model_chunk(model_buf, njcm_bytes)
+            w_idx = len(objects)
+            wall_indices.append(w_idx)
+            objects.append(
+                MldObject(
+                    index=w_idx,
+                    id=vis_id,
+                    name=str(vis_spec.get("name", "wall")),
+                    position=_vec3(
+                        vis_spec.get("position", (0.0, 0.0, 0.0)), "visual_object.position"
+                    ),
+                    rotation=_vec3(
+                        vis_spec.get("rotation", (0.0, 0.0, 0.0)), "visual_object.rotation"
+                    ),
+                    scale=_vec3(vis_spec.get("scale", (1.0, 1.0, 1.0)), "visual_object.scale"),
+                    params=[int(v) & 0xFFFFFFFF for v in vis_spec.get("params", [])],
+                    models=[njcm_rel],
+                    motions=[],
+                    texlists=[None],
+                )
+            )
+
+    for raw_obj in spec.get("objects", []):
+        if "id" not in raw_obj or "name" not in raw_obj:
+            raise MldError("build_mld object entry requires 'id' and 'name'")
+        obj_id = int(raw_obj["id"]) & 0xFFFF
+        register_id(obj_id)
+        obj_name = str(raw_obj["name"])
+        if len(obj_name.encode("ascii")) >= NAME_FIELD_LEN:
+            raise MldError(f"object name {obj_name!r} too long")
+
+        models_list: list[int | None] = []
+        motions_list: list[int | None] = [
+            None if v is None else int(v) for v in raw_obj.get("motions", [])
+        ]
+        if "mesh" in raw_obj and raw_obj["mesh"] is not None:
+            sub_mesh = load_mesh(raw_obj["mesh"], base_dir=base_dir)
+            if any(p.visible for p in sub_mesh.parts):
+                models_list.append(_append_model_chunk(model_buf, build_njcm_model(sub_mesh)))
+            if any(p.collision != "none" for p in sub_mesh.parts):
+                motions_list = [_append_model_chunk(model_buf, build_grnd_chunk(sub_mesh))]
+        elif "hit_volume" in raw_obj and raw_obj["hit_volume"] not in (None, False):
+            models_list = [_resolve_hit_volume_spec(raw_obj["hit_volume"], model_buf, hv_cache)]
+        elif "models" in raw_obj:
+            models_list = [None if v is None else int(v) for v in raw_obj["models"]]
+
+        o_idx = len(objects)
+        if obj_name in ("wall", "mapDrawMod") and ground_idx is not None:
+            wall_indices.append(o_idx)
+        objects.append(
+            MldObject(
+                index=o_idx,
+                id=obj_id,
+                raw_id=int(raw_obj["raw_id"]) if "raw_id" in raw_obj else None,
+                name=obj_name,
+                position=_vec3(raw_obj.get("position", (0.0, 0.0, 0.0)), "position"),
+                rotation=_vec3(raw_obj.get("rotation", (0.0, 0.0, 0.0)), "rotation"),
+                scale=_vec3(raw_obj.get("scale", (1.0, 1.0, 1.0)), "scale"),
+                params=[int(v) & 0xFFFFFFFF for v in raw_obj.get("params", [])],
+                list_08=[int(v) & 0xFFFFFFFF for v in raw_obj.get("list_08", [])],
+                list_0c=[int(v) & 0xFFFFFFFF for v in raw_obj.get("list_0c", [])],
+                models=models_list,
+                motions=motions_list,
+                texlists=[
+                    None if v is None else int(v)
+                    for v in raw_obj.get("texlists", [None] if models_list else [])
+                ],
+                textures=[MldTextureRef.from_dict(t) for t in raw_obj.get("textures", [])],
+            )
+        )
+
+    if ground_idx is not None and wall_indices and not objects[ground_idx].list_0c:
+        objects[ground_idx].list_0c = wall_indices
+
+    if not objects:
+        raise MldError("build_mld spec produced zero objects")
+
+    empty_tex_data = struct.pack(">I", 0) + b"\x00" * (ALIGN_BYTES - 4)
+    out = MldFile(objects=objects, model_data=bytes(model_buf), tex_data=empty_tex_data)
+    return loads(dumps(out))
+
+
+def build_mld_bytes(spec: Mapping[str, Any], *, base_dir: Path | None = None) -> bytes:
+    """Compile a standalone ``NMLD`` spec directly to uncompressed bytes."""
+    return dumps(build_mld(spec, base_dir=base_dir))
+
+
+# ---------------------------------------------------------------------------
 # Delta patching & conflict detection
 # ---------------------------------------------------------------------------
 
@@ -785,12 +2542,7 @@ def _resolve_hit_volume_spec(
     if extents in hv_cache:
         return hv_cache[extents]
 
-    # Ensure model_buf is 32-byte aligned before appending new NJCM chunk
-    pad_len = _align_up(len(model_buf), ALIGN_BYTES) - len(model_buf)
-    if pad_len:
-        model_buf.extend(b"\x00" * pad_len)
-    rel_off = len(model_buf)
-    model_buf.extend(build_box_hit_volume(*extents))
+    rel_off = _append_model_chunk(model_buf, build_box_hit_volume(*extents))
     hv_cache[extents] = rel_off
     return rel_off
 
@@ -800,7 +2552,13 @@ def _resolve_model_refs(
     base_objects_by_uid: Mapping[int, MldObject],
     model_buf: bytearray,
     hv_cache: dict[tuple[float, float, float], int],
+    *,
+    base_dir: Path | None = None,
 ) -> list[int | None] | None:
+    if "mesh" in spec and spec["mesh"] not in (None, False):
+        njcm_bytes = build_njcm_model(spec["mesh"], base_dir=base_dir)
+        rel = _append_model_chunk(model_buf, njcm_bytes)
+        return [rel]
     if "hit_volume" in spec and spec["hit_volume"] not in (None, False):
         rel = _resolve_hit_volume_spec(spec["hit_volume"], model_buf, hv_cache)
         return [rel]
@@ -827,7 +2585,13 @@ def _vec3(val: Any, field_name: str) -> tuple[float, float, float]:
     return (float(val[0]), float(val[1]), float(val[2]))
 
 
-def apply_deltas(mld: MldFile, deltas: Sequence[Mapping[str, Any]]) -> MldFile:
+def apply_deltas(
+    mld: MldFile,
+    deltas: Sequence[Mapping[str, Any]],
+    *,
+    base_dir: Path | None = None,
+    delta_base_dirs: Sequence[Path | None] | None = None,
+) -> MldFile:
     """Apply one or more JSON delta specs to a copy of ``mld``.
 
     Detects conflicting edits across deltas (e.g. modifying a removed object,
@@ -861,10 +2625,11 @@ def apply_deltas(mld: MldFile, deltas: Sequence[Mapping[str, Any]]) -> MldFile:
     removed_orig_indices: set[int] = set()
 
     for d_idx, delta in enumerate(deltas):
+        d_base = delta_base_dirs[d_idx] if delta_base_dirs is not None else base_dir
         ops = _normalize_operations(delta)
         for op in ops:
             kind = op.get("op")
-            if kind not in ("add", "modify", "remove", "clear_triggers"):
+            if kind not in ("add", "modify", "remove", "clear_triggers", "inject_mesh"):
                 raise MldError(f"unsupported delta operation {kind!r}")
 
             if kind == "clear_triggers":
@@ -984,6 +2749,7 @@ def apply_deltas(mld: MldFile, deltas: Sequence[Mapping[str, Any]]) -> MldFile:
                         "model_from_id",
                         "model_from_index",
                         "hit_volume",
+                        "mesh",
                         "motions",
                         "texlists",
                         "textures",
@@ -999,7 +2765,8 @@ def apply_deltas(mld: MldFile, deltas: Sequence[Mapping[str, Any]]) -> MldFile:
                     for fk in mod_fields:
                         canon_fk = (
                             "models"
-                            if fk in ("models", "model_from_id", "model_from_index", "hit_volume")
+                            if fk
+                            in ("models", "model_from_id", "model_from_index", "hit_volume", "mesh")
                             else fk
                         )
                         prev_d = modified_fields_by_delta.get((uid, canon_fk))
@@ -1066,7 +2833,7 @@ def apply_deltas(mld: MldFile, deltas: Sequence[Mapping[str, Any]]) -> MldFile:
                     if "list_0c" in patch_spec:
                         obj.list_0c = [int(v) & 0xFFFFFFFF for v in patch_spec["list_0c"]]
                     resolved_models = _resolve_model_refs(
-                        patch_spec, base_snapshot, model_buf, hv_cache
+                        patch_spec, base_snapshot, model_buf, hv_cache, base_dir=d_base
                     )
                     if resolved_models is not None:
                         obj.models = resolved_models
@@ -1078,6 +2845,93 @@ def apply_deltas(mld: MldFile, deltas: Sequence[Mapping[str, Any]]) -> MldFile:
                         ]
                     if "textures" in patch_spec:
                         obj.textures = [MldTextureRef.from_dict(t) for t in patch_spec["textures"]]
+                any_changed = True
+                continue
+
+            if kind == "inject_mesh":
+                if "mesh" not in op:
+                    raise MldError("inject_mesh operation requires 'mesh'")
+                mesh_data = load_mesh(op["mesh"], base_dir=d_base)
+                has_vis = any(p.visible for p in mesh_data.parts)
+                has_col = any(p.collision != "none" for p in mesh_data.parts)
+                if not has_vis and not has_col:
+                    raise MldError("inject_mesh mesh has neither visible parts nor collision parts")
+
+                njcm_rel: int | None = None
+                if has_vis:
+                    njcm_rel = _append_model_chunk(model_buf, build_njcm_model(mesh_data))
+                grnd_rel: int | None = None
+                if has_col and bool(op.get("inject_collision", True)):
+                    grnd_rel = _append_model_chunk(
+                        model_buf,
+                        build_grnd_chunk(
+                            mesh_data,
+                            cell_size=float(op.get("cell_size", 16.0)),
+                            margin=float(op.get("margin", 16.0)),
+                        ),
+                    )
+
+                if bool(op.get("spawn", True)):
+                    if "id" not in op or "name" not in op:
+                        raise MldError("inject_mesh with spawn=true requires 'id' and 'name'")
+                    new_id = int(op["id"]) & 0xFFFF
+                    new_name = str(op["name"])
+                    if len(new_name.encode("ascii")) >= NAME_FIELD_LEN:
+                        raise MldError(f"object name {new_name!r} too long")
+                    allow_dup = bool(op.get("allow_duplicate_id", False))
+                    if not allow_dup and new_id != 0:
+                        if new_id in added_ids_by_delta:
+                            raise MldConflictError(
+                                f"delta[{d_idx}] inject_mesh adds duplicate object id={new_id}"
+                            )
+                        if any(o.id == new_id for _u, o in records):
+                            raise MldConflictError(
+                                f"delta[{d_idx}] inject_mesh adds object id={new_id} already in MLD"
+                            )
+                    vis_obj = MldObject(
+                        index=len(records),
+                        id=new_id,
+                        raw_id=int(op["raw_id"]) if "raw_id" in op else None,
+                        name=new_name,
+                        position=_vec3(op.get("position", (0.0, 0.0, 0.0)), "position"),
+                        rotation=_vec3(op.get("rotation", (0.0, 0.0, 0.0)), "rotation"),
+                        scale=_vec3(op.get("scale", (1.0, 1.0, 1.0)), "scale"),
+                        params=[int(v) & 0xFFFFFFFF for v in op.get("params", [])],
+                        models=[njcm_rel] if njcm_rel is not None else [None],
+                        motions=[None if v is None else int(v) for v in op.get("motions", [])],
+                        texlists=[
+                            None if v is None else int(v) for v in op.get("texlists", [None])
+                        ],
+                        textures=[MldTextureRef.from_dict(t) for t in op.get("textures", [])],
+                    )
+                    records.append((next_uid, vis_obj))
+                    if new_id != 0:
+                        added_ids_by_delta[new_id] = d_idx
+                    next_uid += 1
+
+                if grnd_rel is not None:
+                    col_id = int(op.get("collision_id", 0)) & 0xFFFF
+                    if col_id != 0 and any(o.id == col_id for _u, o in records):
+                        raise MldConflictError(
+                            f"delta[{d_idx}] inject_mesh collision_id={col_id} already in MLD"
+                        )
+                    if not bool(op.get("spawn", True)) or grnd_rel is not None:
+                        # Attach to a dedicated ground entry when requested (collision_id default unused unless has_col)
+                        col_obj = MldObject(
+                            index=len(records),
+                            id=col_id,
+                            name=str(op.get("collision_name", "ground")),
+                            position=_vec3(op.get("position", (0.0, 0.0, 0.0)), "position"),
+                            rotation=_vec3(op.get("rotation", (0.0, 0.0, 0.0)), "rotation"),
+                            scale=_vec3(op.get("scale", (1.0, 1.0, 1.0)), "scale"),
+                            models=[None],
+                            motions=[grnd_rel],
+                            texlists=[None],
+                        )
+                        records.append((next_uid, col_obj))
+                        if col_id != 0:
+                            added_ids_by_delta[col_id] = d_idx
+                        next_uid += 1
                 any_changed = True
                 continue
 
@@ -1104,7 +2958,9 @@ def apply_deltas(mld: MldFile, deltas: Sequence[Mapping[str, Any]]) -> MldFile:
                             f"delta[{d_idx}] adds object id={new_id} which already exists in base MLD"
                         )
 
-                resolved_models = _resolve_model_refs(op, base_snapshot, model_buf, hv_cache)
+                resolved_models = _resolve_model_refs(
+                    op, base_snapshot, model_buf, hv_cache, base_dir=d_base
+                )
                 new_obj = MldObject(
                     index=len(records),
                     id=new_id,
@@ -1177,10 +3033,16 @@ def apply_deltas(mld: MldFile, deltas: Sequence[Mapping[str, Any]]) -> MldFile:
     return loads(raw)
 
 
-def patch_bytes(base_data: bytes, deltas: Sequence[Mapping[str, Any]]) -> bytes:
+def patch_bytes(
+    base_data: bytes,
+    deltas: Sequence[Mapping[str, Any]],
+    *,
+    base_dir: Path | None = None,
+    delta_base_dirs: Sequence[Path | None] | None = None,
+) -> bytes:
     """Parse ``base_data``, apply ``deltas``, and return uncompressed ``NMLD`` bytes."""
     base = loads(base_data)
-    patched = apply_deltas(base, deltas)
+    patched = apply_deltas(base, deltas, base_dir=base_dir, delta_base_dirs=delta_base_dirs)
     return dumps(patched)
 
 
@@ -1211,9 +3073,44 @@ def _cmd_dump(args: argparse.Namespace) -> int:
 
 def _cmd_patch(args: argparse.Namespace) -> int:
     mld = load(args.base, data_root=args.data)
-    deltas = [json.loads(Path(p).read_text(encoding="utf-8")) for p in args.deltas]
-    patched = apply_deltas(mld, deltas)
+    delta_paths = [Path(p) for p in args.deltas]
+    deltas = [json.loads(p.read_text(encoding="utf-8")) for p in delta_paths]
+    base_dirs = (
+        [args.base_dir] * len(delta_paths)
+        if args.base_dir is not None
+        else [p.parent for p in delta_paths]
+    )
+    patched = apply_deltas(mld, deltas, delta_base_dirs=base_dirs)
     out_bytes = dumps(patched)
+    args.out.parent.mkdir(parents=True, exist_ok=True)
+    args.out.write_bytes(out_bytes)
+    return 0
+
+
+def _cmd_inject_mesh(args: argparse.Namespace) -> int:
+    mld = load(args.base, data_root=args.data)
+    mesh_path = Path(args.mesh)
+    op: dict[str, Any] = {
+        "op": "inject_mesh",
+        "id": args.id,
+        "name": args.name,
+        "mesh": mesh_path.name if args.base_dir is not None else str(mesh_path),
+        "position": [float(v) for v in args.position],
+        "rotation": [float(v) for v in args.rotation],
+        "scale": [float(v) for v in args.scale],
+    }
+    base_dir = args.base_dir if args.base_dir is not None else mesh_path.parent
+    patched = apply_deltas(mld, [{"operations": [op]}], base_dir=base_dir)
+    args.out.parent.mkdir(parents=True, exist_ok=True)
+    args.out.write_bytes(dumps(patched))
+    return 0
+
+
+def _cmd_build(args: argparse.Namespace) -> int:
+    spec_path = Path(args.spec)
+    spec = json.loads(spec_path.read_text(encoding="utf-8"))
+    base_dir = args.base_dir if args.base_dir is not None else spec_path.parent
+    out_bytes = build_mld_bytes(spec, base_dir=base_dir)
     args.out.parent.mkdir(parents=True, exist_ok=True)
     args.out.write_bytes(out_bytes)
     return 0
@@ -1250,8 +3147,28 @@ def build_parser() -> argparse.ArgumentParser:
     p_pat.add_argument("base", help="path to base .mld (or disc path / map id with --data)")
     p_pat.add_argument("deltas", nargs="+", type=Path, help="JSON delta spec file(s)")
     p_pat.add_argument("--data", type=Path, help="extracted/ directory or disc.iso")
+    p_pat.add_argument("--base-dir", type=Path, help="root directory for relative mesh files")
     p_pat.add_argument("--out", "-o", type=Path, required=True, help="output uncompressed .mld")
     p_pat.set_defaults(func=_cmd_patch)
+
+    p_inj = sub.add_parser("inject-mesh", help="compile a 3D mesh and inject it into a base MLD")
+    p_inj.add_argument("base", help="path to base .mld (or disc path / map id with --data)")
+    p_inj.add_argument("mesh", type=Path, help="path to .mesh.json, .obj, or .gltf file")
+    p_inj.add_argument("--id", type=int, default=900, help="0x68 scene object ID")
+    p_inj.add_argument("--name", default="wall", help="0x68 handler name (wall/fldIsland/...)")
+    p_inj.add_argument("--position", nargs=3, type=float, default=[0.0, 0.0, 0.0])
+    p_inj.add_argument("--rotation", nargs=3, type=float, default=[0.0, 0.0, 0.0])
+    p_inj.add_argument("--scale", nargs=3, type=float, default=[1.0, 1.0, 1.0])
+    p_inj.add_argument("--data", type=Path, help="extracted/ directory or disc.iso")
+    p_inj.add_argument("--base-dir", type=Path, help="root directory for relative mesh resources")
+    p_inj.add_argument("--out", "-o", type=Path, required=True, help="output uncompressed .mld")
+    p_inj.set_defaults(func=_cmd_inject_mesh)
+
+    p_bld = sub.add_parser("build", help="compile a standalone MLD from a JSON/3D mesh build spec")
+    p_bld.add_argument("spec", type=Path, help="path to JSON mld_build specification")
+    p_bld.add_argument("--base-dir", type=Path, help="root directory for relative mesh files")
+    p_bld.add_argument("--out", "-o", type=Path, required=True, help="output uncompressed .mld")
+    p_bld.set_defaults(func=_cmd_build)
 
     p_val = sub.add_parser("validate", help="validate MLD header, alignment, and pointers")
     p_val.add_argument("input", help="path to .mld (or disc path / map id with --data)")

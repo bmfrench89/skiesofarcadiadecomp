@@ -3,9 +3,11 @@
   "operations": [
     {
       "op": "mld_patch",
-      "base": "field/a099a.mld",
+      "base": "field/a099{phase}.mld",
+      "phases": "a..q",
+      "exclude_phases": ["n"],
       "deltas": ["maps/a099a_island.json"],
-      "dst": "field/a099a.mld"
+      "dst": "field/a099{phase}.mld"
     },
     {
       "op": "sct_inject",
@@ -42,6 +44,16 @@
       "op": "sct_assemble",
       "src": "scripts/me360b.txt",
       "dst": "field/me360b.sct"
+    },
+    {
+      "op": "mld_build",
+      "src": "maps/a360c_build.json",
+      "dst": "field/a360c.mld"
+    },
+    {
+      "op": "sct_assemble",
+      "src": "scripts/me360c.txt",
+      "dst": "field/me360c.sct"
     },
     {
       "op": "evp_patch",

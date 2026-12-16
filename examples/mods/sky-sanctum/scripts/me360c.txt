@@ -1,0 +1,51 @@
+# Aether Pinnacle (360c) — 100% from-scratch custom 3D chamber built via T8 mld_build.
+init:
+    EVAL (1)
+    EVENT_LOCK
+    OP_93 (1)
+    OP_92 (1)
+    OP_77 (0) (0.0) (0.5) (10.0) (0)
+    OP_74 (12) (26) (41.3) (DEF) (DEF) (DEF) (0)
+    FLAG_CLR 1857
+    RETURN
+
+loop:
+    EVAL (1)
+    IF_FLAG !1857 {
+        FADEIN (30)
+        FLAG_SET 1857
+        EVENT_UNLOCK
+    }
+    RETURN
+
+M03001:
+    EVAL (1)
+    EVENT_LOCK
+    ENTER (sys[10])
+    WAIT? (1)
+    DEFMO (sys[10]) (1) (DEF) (1)
+    OP_201
+    OP_202
+    IF_FLAG !24579 {
+        MSG "Aether Monolith: The Pinnacle crowns your victory! Receive the Warden's Moon Blessing."
+        ITEM_ADD 240
+        FLAG_SET 24579
+    } else {
+        MSG "Aether Monolith: The Moon Stones resonate in calm harmony. HP and MP restored."
+    }
+    ACTRET (sys[10])
+    EVENT_UNLOCK
+    RETURN
+
+M06001:
+    EVAL (1)
+    EVENT_LOCK
+    ENTER (sys[10])
+    WAIT? (1)
+    DEFMO (sys[10]) (1) (DEF) (1)
+    FADEOUT (30)
+    WAIT? (30)
+    ACTRET (sys[10])
+    WARP "me360b.sct"
+    EVENT_UNLOCK
+    RETURN

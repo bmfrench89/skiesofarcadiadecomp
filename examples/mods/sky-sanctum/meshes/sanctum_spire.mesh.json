@@ -1,0 +1,126 @@
+{
+  "name": "sky_sanctum_overworld_spire",
+  "materials": {
+    "sky_rock": {
+      "diffuse": "#5E6B88",
+      "ambient": "#2E364D",
+      "unlit": false
+    },
+    "aether_crystal": {
+      "diffuse": "#FFFFFF",
+      "ambient": "#FFFFFF",
+      "unlit": true
+    }
+  },
+  "parts": [
+    {
+      "name": "island_shelf",
+      "primitive": "platform",
+      "material": "sky_rock",
+      "center": [0.0, -14.0, 0.0],
+      "radius_top": 46.0,
+      "radius_bottom": 20.0,
+      "height": 34.0,
+      "segments": 8,
+      "center_color": "#7D8CA8",
+      "edge_color": "#586682",
+      "side_color": "#3F4963",
+      "bottom_color": "#262E42",
+      "collision": "none"
+    },
+    {
+      "name": "island_keel",
+      "primitive": "cylinder",
+      "material": "sky_rock",
+      "center": [0.0, -52.0, 0.0],
+      "radius_top": 19.0,
+      "radius_bottom": 1.5,
+      "height": 42.0,
+      "segments": 8,
+      "top_color": "#363E55",
+      "edge_color": "#363E55",
+      "side_color": "#232A3C",
+      "bottom_color": "#181E2C",
+      "collision": "none"
+    },
+    {
+      "name": "sanctum_plinth",
+      "primitive": "platform",
+      "material": "sky_rock",
+      "center": [0.0, 6.0, 0.0],
+      "radius_top": 20.0,
+      "radius_bottom": 26.0,
+      "height": 10.0,
+      "segments": 6,
+      "center_color": "#90A4C8",
+      "edge_color": "#647699",
+      "side_color": "#45526E",
+      "collision": "none"
+    },
+    {
+      "name": "central_crystal_spire",
+      "primitive": "crystal_spire",
+      "material": "aether_crystal",
+      "center": [0.0, 10.0, 0.0],
+      "bottom_y": 10.0,
+      "radius": 15.0,
+      "height": 96.0,
+      "base_height": 26.0,
+      "taper": 0.62,
+      "segments": 6,
+      "bottom_color": "#1D6FB8",
+      "mid_color": "#48D8FF",
+      "top_color": "#E6FFFF",
+      "pointed_bottom": false,
+      "collision": "none"
+    },
+    {
+      "name": "shard_ne",
+      "primitive": "octahedron",
+      "material": "aether_crystal",
+      "center": [34.0, 34.0, -34.0],
+      "radius": 7.5,
+      "height": 26.0,
+      "top_color": "#E8FFFF",
+      "mid_color": "#4EE0FF",
+      "bottom_color": "#1F74C4",
+      "collision": "none"
+    },
+    {
+      "name": "shard_nw",
+      "primitive": "octahedron",
+      "material": "aether_crystal",
+      "center": [-34.0, 38.0, -34.0],
+      "radius": 7.5,
+      "height": 26.0,
+      "top_color": "#FFF6B8",
+      "mid_color": "#5CE6FF",
+      "bottom_color": "#1F74C4",
+      "collision": "none"
+    },
+    {
+      "name": "shard_se",
+      "primitive": "octahedron",
+      "material": "aether_crystal",
+      "center": [34.0, 30.0, 34.0],
+      "radius": 7.5,
+      "height": 26.0,
+      "top_color": "#E8FFFF",
+      "mid_color": "#4EE0FF",
+      "bottom_color": "#1F74C4",
+      "collision": "none"
+    },
+    {
+      "name": "shard_sw",
+      "primitive": "octahedron",
+      "material": "aether_crystal",
+      "center": [-34.0, 36.0, 34.0],
+      "radius": 7.5,
+      "height": 26.0,
+      "top_color": "#FFF6B8",
+      "mid_color": "#5CE6FF",
+      "bottom_color": "#1F74C4",
+      "collision": "none"
+    }
+  ]
+}

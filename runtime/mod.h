@@ -75,6 +75,13 @@ uint32_t mod_claims_text(char* buf, uint32_t cap);
 int mod_claims_count(void);
 int mod_claims_check(const uint8_t* text, uint32_t n);
 
+typedef struct ModClaimInfo {
+    char mod_id[16];
+    char claim_name[24];
+    uint16_t flag_id;
+} ModClaimInfo;
+int mod_query_claims(ModClaimInfo* out, int max_claims);
+
 /* Apply the loaded patches; called once a frame from the frame hook, after
  * SOA_PEEK and SOA_POKE. Memory writes only: it runs inside the XFB copy. */
 void mod_frame(CpuState* s, unsigned frame);

@@ -13,9 +13,10 @@
 #include <stddef.h>
 #include <stdint.h>
 
-#define SOA_COMPANION_MAGIC   0x534F4143u /* 'SOAC' */
-#define SOA_COMPANION_ABI     1u
-#define SOA_COMPANION_CMD_CAP 32u
+#define SOA_COMPANION_MAGIC      0x534F4143u /* 'SOAC' */
+#define SOA_COMPANION_ABI        2u
+#define SOA_COMPANION_CMD_CAP    32u
+#define SOA_COMPANION_CLAIMS_MAX 12u
 
 enum {
     SOA_COMP_CMD_NONE = 0,
@@ -51,6 +52,14 @@ typedef struct {
     uint32_t status;         /* actor+28 */
     int16_t  elem_mult[6];   /* actor+40..51: Green, Red, Purple, Blue, Yellow, Silver */
 } SoaCompanionActor;
+
+typedef struct {
+    char     mod_id[16];     /* NUL-terminated short mod id */
+    char     claim_name[24]; /* NUL-terminated claim name */
+    uint16_t flag_id;        /* assigned story flag (24576..27327) */
+    uint8_t  state;          /* 0 or 1 from story_flag(flag_id) */
+    uint8_t  pad;
+} SoaCompanionModClaim;
 
 typedef struct {
     /* Header (24 bytes, +0..+23) */
@@ -119,12 +128,30 @@ typedef struct {
     int16_t  ship_sp_regen;  /* 0x803063F0 + 12 */
     uint8_t  ship_valid;     /* 1 when scene == 6 && map_num >= 500 */
     uint8_t  pad3;
+
+    /* L12i-2 Dungeon kmap, Per-Room Chests, Crew & Bounties (24 bytes, +640..+663) */
+    uint16_t kmap_flag_base;
+    uint16_t kmap_cells_explored;
+    uint8_t  has_kmap;
+    uint8_t  area_chests_opened;
+    uint8_t  area_chests_total;
+    uint8_t  pad4;
+    uint32_t crew_mask;           /* bits 0..21 from story_flag(1039 + i) */
+    uint8_t  crew_count;          /* 0..22 */
+    uint8_t  bounties_claimed;    /* B[108] at 0x80310A88 */
+    uint8_t  bounties[8];         /* B[100..107] at 0x80310A80..87 (0..3) */
+    uint8_t  active_claims_count; /* 0..12 populated mod_claims */
+    uint8_t  pad5;
+
+    /* L12i-2 Custom Mod Quest Claims (528 bytes, +664..+1191) */
+    SoaCompanionModClaim mod_claims[SOA_COMPANION_CLAIMS_MAX];
 } SoaCompanionSnapshot;
 
 #if defined(__STDC_VERSION__) && __STDC_VERSION__ >= 201112L
 _Static_assert(sizeof(SoaCompanionPartyMember) == 12, "SoaCompanionPartyMember must be 12 bytes");
 _Static_assert(sizeof(SoaCompanionActor) == 32, "SoaCompanionActor must be 32 bytes");
-_Static_assert(sizeof(SoaCompanionSnapshot) == 640, "SoaCompanionSnapshot must be 640 bytes");
+_Static_assert(sizeof(SoaCompanionModClaim) == 44, "SoaCompanionModClaim must be 44 bytes");
+_Static_assert(sizeof(SoaCompanionSnapshot) == 1192, "SoaCompanionSnapshot must be 1192 bytes");
 #endif
 
 void companion_init(void);

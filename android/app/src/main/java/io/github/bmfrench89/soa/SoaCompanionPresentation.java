@@ -29,9 +29,10 @@ import java.util.Locale;
  */
 public final class SoaCompanionPresentation extends Presentation {
 
-    private static final int SNAP_BYTES = 640;
+    private static final int SNAP_BYTES = 1192;
     private static final int SNAP_MAGIC = 0x534F4143;
-    private static final int SNAP_ABI = 1;
+    private static final int SNAP_ABI = 2;
+    private static final int MAX_MOD_CLAIMS = 12;
 
     private static final int CMD_TURBO_TOGGLE = 1;
     private static final int CMD_CYCLE_ENCOUNTERS = 3;
@@ -177,6 +178,23 @@ public final class SoaCompanionPresentation extends Presentation {
         private int mShipSpMax;
         private int mShipSpRegen;
         private boolean mShipValid;
+
+        // L12i-2: Dungeon kmap, Per-Room Chests, Crew, Bounties & Mod Quests
+        private int mKmapFlagBase;
+        private int mKmapCellsExplored;
+        private boolean mHasKmap;
+        private int mAreaChestsOpened;
+        private int mAreaChestsTotal;
+        private int mCrewMask;
+        private int mCrewCount;
+        private int mBountiesClaimed;
+        private final int[] mBounties = new int[8];
+        private int mActiveClaimsCount;
+        private final String[] mClaimModIds = new String[MAX_MOD_CLAIMS];
+        private final String[] mClaimNames = new String[MAX_MOD_CLAIMS];
+        private final int[] mClaimFlagIds = new int[MAX_MOD_CLAIMS];
+        private final boolean[] mClaimStates = new boolean[MAX_MOD_CLAIMS];
+        private final byte[] mTmpAscii = new byte[24];
 
         private int mSelectedTab = TAB_AUTO;
         private boolean mPolling = true;
@@ -324,6 +342,41 @@ public final class SoaCompanionPresentation extends Presentation {
             mShipSpMax = mBuf.getShort(634);
             mShipSpRegen = mBuf.getShort(636);
             mShipValid = mBuf.get(638) != 0;
+
+            mKmapFlagBase = mBuf.getShort(640) & 0xFFFF;
+            mKmapCellsExplored = mBuf.getShort(642) & 0xFFFF;
+            mHasKmap = mBuf.get(644) != 0;
+            mAreaChestsOpened = mBuf.get(645) & 0xFF;
+            mAreaChestsTotal = mBuf.get(646) & 0xFF;
+            mCrewMask = mBuf.getInt(648);
+            mCrewCount = mBuf.get(652) & 0xFF;
+            mBountiesClaimed = mBuf.get(653) & 0xFF;
+            for (int i = 0; i < 8; i++) {
+                mBounties[i] = mBuf.get(654 + i) & 0xFF;
+            }
+            mActiveClaimsCount = Math.min(MAX_MOD_CLAIMS, mBuf.get(662) & 0xFF);
+            for (int i = 0; i < mActiveClaimsCount; i++) {
+                int base = 664 + i * 44;
+                int flagId = mBuf.getShort(base + 40) & 0xFFFF;
+                mClaimStates[i] = mBuf.get(base + 42) != 0;
+                if (mClaimFlagIds[i] != flagId || mClaimModIds[i] == null || mClaimNames[i] == null) {
+                    mClaimFlagIds[i] = flagId;
+                    mClaimModIds[i] = readAscii(base, 16);
+                    mClaimNames[i] = readAscii(base + 16, 24);
+                }
+            }
+        }
+
+        private String readAscii(int offset, int maxLen) {
+            int len = 0;
+            while (len < maxLen) {
+                byte b = mBuf.get(offset + len);
+                if (b == 0) {
+                    break;
+                }
+                mTmpAscii[len++] = b;
+            }
+            return new String(mTmpAscii, 0, len, java.nio.charset.StandardCharsets.US_ASCII);
         }
 
         private int resolvedTab() {
@@ -473,18 +526,38 @@ public final class SoaCompanionPresentation extends Presentation {
         private void drawSkyFieldPanel(Canvas c, float l, float t, float r, float b) {
             float mid = l + (r - l) * 0.48f;
             float gap = 14f;
-            // Left card: 12x14 World Visited Grid or 16x16 kmap
-            drawCard(c, l, t, mid - gap * 0.5f, b);
-            boolean showKmap = (mSkyMode == 0 && mMapNum != 99);
+            float leftR = mid - gap * 0.5f;
+            // Left card: 16x16 Dungeon Fog-of-War kmap when has_kmap == 1, else 12x14 World Visited Grid
+            drawCard(c, l, t, leftR, b);
+            boolean showKmap = mHasKmap;
             mText.setFakeBoldText(true);
-            mText.setTextSize(22f);
+            mText.setTextSize(21f);
             mText.setColor(BRASS);
-            c.drawText(showKmap ? "DUNGEON KMAP (16x16 FLAGMAP)" : "WORLD VISITED GRID (12x14)", l + 20f, t + 34f, mText);
+            c.drawText(showKmap ? "DUNGEON FOG-OF-WAR (16x16)" : "WORLD VISITED GRID (12x14)", l + 20f, t + 34f, mText);
+
+            if (showKmap) {
+                int pct = (mKmapCellsExplored * 100) / 256;
+                String badge = String.format(Locale.US, "%d%% EXPLORED (%d/256)", pct, mKmapCellsExplored);
+                float bw = 205f;
+                mTmpRect.set(leftR - bw - 14f, t + 11f, leftR - 14f, t + 41f);
+                mPaint.setStyle(Paint.Style.FILL);
+                mPaint.setColor(pct >= 100 ? 0xFF422006 : 0xFF0C2D48);
+                c.drawRoundRect(mTmpRect, 9f, 9f, mPaint);
+                mPaint.setStyle(Paint.Style.STROKE);
+                mPaint.setStrokeWidth(1.5f);
+                mPaint.setColor(pct >= 100 ? SP_GOLD : 0xFF38BDF8);
+                c.drawRoundRect(mTmpRect, 9f, 9f, mPaint);
+                mText.setTextAlign(Paint.Align.CENTER);
+                mText.setTextSize(14f);
+                mText.setColor(pct >= 100 ? SP_GOLD : 0xFF7DD3FC);
+                c.drawText(badge, mTmpRect.centerX(), mTmpRect.centerY() + 5f, mText);
+                mText.setTextAlign(Paint.Align.LEFT);
+            }
             mText.setFakeBoldText(false);
 
             float gx = l + 24f;
             float gy = t + 52f;
-            float gw = (mid - gap * 0.5f) - l - 48f;
+            float gw = leftR - l - 48f;
             float gh = b - gy - 20f;
             int cols = showKmap ? 16 : 14;
             int rows = showKmap ? 16 : 12;
@@ -501,27 +574,79 @@ public final class SoaCompanionPresentation extends Presentation {
                     mPaint.setStyle(Paint.Style.FILL);
                     mPaint.setColor(on ? (showKmap ? 0xFF38BDF8 : BRASS) : CARD_ALT);
                     c.drawRoundRect(mTmpRect, 3f, 3f, mPaint);
+                    if (showKmap && on) {
+                        mPaint.setStyle(Paint.Style.STROKE);
+                        mPaint.setStrokeWidth(1f);
+                        mPaint.setColor(SP_GOLD);
+                        c.drawRoundRect(mTmpRect, 3f, 3f, mPaint);
+                    }
                 }
             }
 
-            // Right top: Exploration & Cupil
+            // Right top: Exploration, Area Chests & Cupil
             float rl = mid + gap * 0.5f;
-            float splitY = t + (b - t) * 0.42f;
+            float splitY = t + (b - t) * 0.45f;
             drawCard(c, rl, t, r, splitY - gap * 0.5f);
             mText.setFakeBoldText(true);
-            mText.setTextSize(22f);
-            mText.setColor(BRASS);
-            c.drawText("EXPLORATION & CUPIL", rl + 20f, t + 34f, mText);
-            mText.setFakeBoldText(false);
             mText.setTextSize(21f);
-            mText.setColor(TEXT_MAIN);
-            c.drawText(String.format(Locale.US, "Discoveries: %d / 88", mDiscoveries), rl + 20f, t + 74f, mText);
-            c.drawText(String.format(Locale.US, "Chests Opened: %d / %d", mChestsOpened, mChestsTotal), rl + 20f, t + 110f, mText);
-            c.drawText(String.format(Locale.US, "Cupil Form: %d   •   Chams: %d   •   Abirik: %d", mCupilForm, mChams, mAbirikChams),
-                    rl + 20f, t + 146f, mText);
-            mText.setColor(TEXT_MUTED);
-            c.drawText(String.format(Locale.US, "Story Vars B[2..6]: %d, %d, %d, %d, %d",
-                    mStoryB[0], mStoryB[1], mStoryB[2], mStoryB[3], mStoryB[4]), rl + 20f, t + 182f, mText);
+            mText.setColor(BRASS);
+            boolean inFieldRoom = (mSkyMode == 0 && mMapNum < 500);
+            c.drawText(inFieldRoom ? "ROOM TREASURE & EXPLORATION" : "EXPLORATION & CUPIL", rl + 20f, t + 34f, mText);
+            mText.setFakeBoldText(false);
+
+            if (inFieldRoom) {
+                float pillL = rl + 20f;
+                float pillR = r - 20f;
+                float pillT = t + 48f;
+                float pillB = t + 92f;
+                boolean noChests = (mAreaChestsTotal == 0);
+                boolean allClear = (mAreaChestsTotal > 0 && mAreaChestsOpened >= mAreaChestsTotal);
+                mTmpRect.set(pillL, pillT, pillR, pillB);
+                mPaint.setStyle(Paint.Style.FILL);
+                mPaint.setColor(allClear ? 0xFF422006 : (noChests ? CARD_ALT : 0xFF0C2D48));
+                c.drawRoundRect(mTmpRect, 10f, 10f, mPaint);
+                mPaint.setStyle(Paint.Style.STROKE);
+                mPaint.setStrokeWidth(2f);
+                mPaint.setColor(allClear ? SP_GOLD : (noChests ? BRASS_DIM : 0xFF38BDF8));
+                c.drawRoundRect(mTmpRect, 10f, 10f, mPaint);
+
+                String chestText = noChests
+                        ? "AREA CHESTS: NO CHESTS IN ROOM"
+                        : (allClear
+                            ? String.format(Locale.US, "AREA CHESTS: %d / %d  •  ALL CLEAR", mAreaChestsOpened, mAreaChestsTotal)
+                            : String.format(Locale.US, "AREA CHESTS: %d / %d", mAreaChestsOpened, mAreaChestsTotal));
+                mText.setTextAlign(Paint.Align.CENTER);
+                mText.setFakeBoldText(true);
+                mText.setTextSize(19f);
+                mText.setColor(allClear ? SP_GOLD : (noChests ? TEXT_MUTED : 0xFF7DD3FC));
+                c.drawText(chestText, mTmpRect.centerX(), mTmpRect.centerY() + 7f, mText);
+                mText.setTextAlign(Paint.Align.LEFT);
+                mText.setFakeBoldText(false);
+
+                mText.setTextSize(19f);
+                mText.setColor(TEXT_MAIN);
+                c.drawText(String.format(Locale.US, "Total Chests: %d / %d   •   Discoveries: %d / 88",
+                        mChestsOpened, mChestsTotal, mDiscoveries), rl + 20f, t + 124f, mText);
+                c.drawText(String.format(Locale.US, "Cupil Form: %d   •   Chams: %d   •   Abirik: %d",
+                        mCupilForm, mChams, mAbirikChams), rl + 20f, t + 156f, mText);
+                mText.setColor(TEXT_MUTED);
+                c.drawText(showKmap
+                        ? String.format(Locale.US, "kmap Flag Base: %d   •   Cells Explored: %d / 256",
+                                mKmapFlagBase, mKmapCellsExplored)
+                        : String.format(Locale.US, "No kmap grid for a%03d%c", mMapNum,
+                                (mMapLetter >= 'a' && mMapLetter <= 'z') ? (char) mMapLetter : 'a'),
+                        rl + 20f, t + 188f, mText);
+            } else {
+                mText.setTextSize(21f);
+                mText.setColor(TEXT_MAIN);
+                c.drawText(String.format(Locale.US, "Discoveries: %d / 88", mDiscoveries), rl + 20f, t + 74f, mText);
+                c.drawText(String.format(Locale.US, "Chests Opened: %d / %d", mChestsOpened, mChestsTotal), rl + 20f, t + 110f, mText);
+                c.drawText(String.format(Locale.US, "Cupil Form: %d   •   Chams: %d   •   Abirik: %d", mCupilForm, mChams, mAbirikChams),
+                        rl + 20f, t + 146f, mText);
+                mText.setColor(TEXT_MUTED);
+                c.drawText(String.format(Locale.US, "Story Vars B[2..6]: %d, %d, %d, %d, %d",
+                        mStoryB[0], mStoryB[1], mStoryB[2], mStoryB[3], mStoryB[4]), rl + 20f, t + 182f, mText);
+            }
 
             // Right bottom: Party Summary
             drawCard(c, rl, splitY + gap * 0.5f, r, b);
@@ -721,36 +846,199 @@ public final class SoaCompanionPresentation extends Presentation {
         }
 
         private void drawLogPanel(Canvas c, float l, float t, float r, float b) {
-            drawCard(c, l, t, r, b);
-            mText.setFakeBoldText(true);
-            mText.setTextSize(24f);
-            mText.setColor(BRASS);
-            c.drawText("EXPANSION & DIAGNOSTICS LOG", l + 24f, t + 40f, mText);
-            mText.setFakeBoldText(false);
-            mText.setTextSize(21f);
-            mText.setColor(TEXT_MAIN);
+            float gap = 14f;
+            float mid = l + (r - l) * 0.51f;
+            float leftR = mid - gap * 0.5f;
+            float rightL = mid + gap * 0.5f;
+            float splitY = t + (b - t) * 0.46f;
 
-            float y = t + 90f;
-            String[] lines = {
-                    String.format(Locale.US, "Frame Counter: %d   |   Mods Loaded: %d   |   Mod Claims: %d",
-                            mFrameCounter, mModCount, mClaimsCount),
-                    String.format(Locale.US, "Scene: %d   |   Field State: %d   |   Sky Mode: %d   |   Map: a%03d%c",
-                            mScene, mFieldState, mSkyMode, mMapNum,
-                            (mMapLetter >= 'a' && mMapLetter <= 'z') ? (char) mMapLetter : 'a'),
-                    String.format(Locale.US, "Event Lock: %s (flag1087=%s, scriptBusy=%s)",
-                            mEventLocked ? "LOCKED" : "OPEN", mFlag1087, mScriptBusy),
-                    String.format(Locale.US, "Discoveries: %d / 88   |   Chests: %d / %d",
-                            mDiscoveries, mChestsOpened, mChestsTotal),
-                    String.format(Locale.US, "Encounter Multiplier Byte (0x8030B7AD): %d (%s)",
-                            mEncounterMult, encLabel())
-            };
-            for (String ln : lines) {
-                c.drawText(ln, l + 24f, y, mText);
-                y += 42f;
+            // Left Top: Blue Rogues Crew Roster (22 badges from crew_mask)
+            drawCard(c, l, t, leftR, splitY - gap * 0.5f);
+            mText.setFakeBoldText(true);
+            mText.setTextSize(20f);
+            mText.setColor(BRASS);
+            c.drawText("CREW ROSTER", l + 18f, t + 32f, mText);
+            mText.setTextAlign(Paint.Align.RIGHT);
+            mText.setTextSize(17f);
+            mText.setColor(mCrewCount >= 22 ? SP_GOLD : TEXT_MAIN);
+            c.drawText(String.format(Locale.US, "%d / 22 Recruited", mCrewCount), leftR - 18f, t + 32f, mText);
+            mText.setTextAlign(Paint.Align.LEFT);
+            mText.setFakeBoldText(false);
+
+            float cgx = l + 18f;
+            float cgy = t + 48f;
+            float cgw = (leftR - 18f) - cgx;
+            float cgh = (splitY - gap * 0.5f - 14f) - cgy;
+            float ccw = cgw / 6f;
+            float cch = cgh / 4f;
+            mText.setTextAlign(Paint.Align.CENTER);
+            mText.setTextSize(16f);
+            for (int i = 0; i < 22; i++) {
+                int col = i % 6;
+                int row = i / 6;
+                boolean on = ((mCrewMask >>> i) & 1) != 0;
+                mTmpRect.set(cgx + col * ccw + 3f, cgy + row * cch + 3f,
+                        cgx + (col + 1) * ccw - 3f, cgy + (row + 1) * cch - 3f);
+                mPaint.setStyle(Paint.Style.FILL);
+                mPaint.setColor(on ? BRASS : CARD_ALT);
+                c.drawRoundRect(mTmpRect, 8f, 8f, mPaint);
+                mPaint.setStyle(Paint.Style.STROKE);
+                mPaint.setStrokeWidth(1.5f);
+                mPaint.setColor(on ? SP_GOLD : BRASS_DIM);
+                c.drawRoundRect(mTmpRect, 8f, 8f, mPaint);
+                mText.setFakeBoldText(on);
+                mText.setColor(on ? 0xFF0A1222 : TEXT_MUTED);
+                c.drawText(String.format(Locale.US, "C%02d", i + 1), mTmpRect.centerX(), mTmpRect.centerY() + 6f, mText);
             }
+            mText.setTextAlign(Paint.Align.LEFT);
+            mText.setFakeBoldText(false);
+
+            // Left Bottom: Wanted Bounty Board (8 pills from bounties[0..7])
+            float botT = splitY + gap * 0.5f;
+            drawCard(c, l, botT, leftR, b);
+            mText.setFakeBoldText(true);
+            mText.setTextSize(20f);
+            mText.setColor(BRASS);
+            c.drawText("WANTED BOUNTY BOARD", l + 18f, botT + 32f, mText);
+            mText.setTextAlign(Paint.Align.RIGHT);
+            mText.setTextSize(17f);
+            mText.setColor(mBountiesClaimed >= 8 ? SP_GOLD : TEXT_MAIN);
+            c.drawText(String.format(Locale.US, "%d / 8 Claimed", mBountiesClaimed), leftR - 18f, botT + 32f, mText);
+            mText.setTextAlign(Paint.Align.LEFT);
+            mText.setFakeBoldText(false);
+
+            float bgx = l + 18f;
+            float bgy = botT + 48f;
+            float bgw = (leftR - 18f) - bgx;
+            float bgh = (b - 14f) - bgy;
+            float bcw = bgw / 2f;
+            float bch = bgh / 4f;
+            for (int i = 0; i < 8; i++) {
+                int col = i % 2;
+                int row = i / 2;
+                int st = mBounties[i];
+                float pl = bgx + col * bcw + 4f;
+                float pt = bgy + row * bch + 4f;
+                float pr = bgx + (col + 1) * bcw - 4f;
+                float pb = bgy + (row + 1) * bch - 4f;
+
+                int fill = CARD_ALT;
+                int border = BRASS_DIM;
+                int txtColor = TEXT_MUTED;
+                String stLabel = "UNSEEN";
+                if (st == 1) {
+                    fill = 0xFF1E3A8A;
+                    border = 0xFF60A5FA;
+                    txtColor = 0xFFDBEAFE;
+                    stLabel = "ACTIVE";
+                } else if (st == 2) {
+                    fill = 0xFF78350F;
+                    border = SP_GOLD;
+                    txtColor = SP_GOLD;
+                    stLabel = "DEFEATED";
+                } else if (st >= 3) {
+                    fill = 0xFF14532D;
+                    border = HP_GREEN;
+                    txtColor = 0xFFD1FAE5;
+                    stLabel = "CLAIMED";
+                }
+                mTmpRect.set(pl, pt, pr, pb);
+                mPaint.setStyle(Paint.Style.FILL);
+                mPaint.setColor(fill);
+                c.drawRoundRect(mTmpRect, 9f, 9f, mPaint);
+                mPaint.setStyle(Paint.Style.STROKE);
+                mPaint.setStrokeWidth(1.5f);
+                mPaint.setColor(border);
+                c.drawRoundRect(mTmpRect, 9f, 9f, mPaint);
+
+                mText.setFakeBoldText(true);
+                mText.setTextSize(16f);
+                mText.setColor(TEXT_MAIN);
+                c.drawText(String.format(Locale.US, "#%d", i + 1), pl + 12f, mTmpRect.centerY() + 6f, mText);
+                mText.setTextAlign(Paint.Align.RIGHT);
+                mText.setColor(txtColor);
+                c.drawText(stLabel, pr - 12f, mTmpRect.centerY() + 6f, mText);
+                mText.setTextAlign(Paint.Align.LEFT);
+                mText.setFakeBoldText(false);
+            }
+
+            // Right Card: Expansion & Mod Quests Checklist + Diagnostics Footer
+            drawCard(c, rightL, t, r, b);
+            mText.setFakeBoldText(true);
+            mText.setTextSize(20f);
+            mText.setColor(BRASS);
+            c.drawText("EXPANSION & MOD QUESTS", rightL + 18f, t + 32f, mText);
+            mText.setTextAlign(Paint.Align.RIGHT);
+            mText.setTextSize(17f);
+            mText.setColor(TEXT_MUTED);
+            c.drawText(String.format(Locale.US, "%d Active Claim%s", mActiveClaimsCount, mActiveClaimsCount == 1 ? "" : "s"),
+                    r - 18f, t + 32f, mText);
+            mText.setTextAlign(Paint.Align.LEFT);
+            mText.setFakeBoldText(false);
+
+            float qTop = t + 48f;
+            float footerTop = b - 68f;
+            if (mActiveClaimsCount == 0) {
+                mText.setTextAlign(Paint.Align.CENTER);
+                mText.setTextSize(20f);
+                mText.setColor(TEXT_MUTED);
+                c.drawText("No expansion quests claimed", (rightL + r) * 0.5f, (qTop + footerTop) * 0.5f, mText);
+                mText.setTextAlign(Paint.Align.LEFT);
+            } else {
+                float rowH = Math.min(44f, (footerTop - qTop - 8f) / Math.max(1, mActiveClaimsCount));
+                for (int i = 0; i < mActiveClaimsCount; i++) {
+                    float ry = qTop + i * rowH;
+                    boolean done = mClaimStates[i];
+                    mTmpRect.set(rightL + 18f, ry + 3f, r - 18f, ry + rowH - 4f);
+                    mPaint.setStyle(Paint.Style.FILL);
+                    mPaint.setColor(done ? 0xFF2D2309 : CARD_ALT);
+                    c.drawRoundRect(mTmpRect, 8f, 8f, mPaint);
+                    if (done) {
+                        mPaint.setStyle(Paint.Style.STROKE);
+                        mPaint.setStrokeWidth(1.5f);
+                        mPaint.setColor(SP_GOLD);
+                        c.drawRoundRect(mTmpRect, 8f, 8f, mPaint);
+                    }
+
+                    mText.setFakeBoldText(true);
+                    mText.setTextSize(16f);
+                    mText.setColor(done ? SP_GOLD : TEXT_MUTED);
+                    c.drawText(done ? "[✓]" : "[ ]", rightL + 28f, mTmpRect.centerY() + 6f, mText);
+
+                    mText.setFakeBoldText(done);
+                    mText.setColor(done ? TEXT_MAIN : TEXT_MUTED);
+                    String modId = mClaimModIds[i] != null ? mClaimModIds[i] : "";
+                    String cname = mClaimNames[i] != null ? mClaimNames[i] : "";
+                    c.drawText(modId + " • " + cname, rightL + 66f, mTmpRect.centerY() + 6f, mText);
+
+                    mText.setTextAlign(Paint.Align.RIGHT);
+                    mText.setTextSize(14f);
+                    mText.setColor(TEXT_MUTED);
+                    c.drawText(String.format(Locale.US, "F%d", mClaimFlagIds[i]), r - 28f, mTmpRect.centerY() + 5f, mText);
+                    mText.setTextAlign(Paint.Align.LEFT);
+                }
+                mText.setFakeBoldText(false);
+            }
+
+            // Diagnostics Footer
+            mPaint.setStyle(Paint.Style.STROKE);
+            mPaint.setStrokeWidth(1f);
+            mPaint.setColor(BRASS_DIM);
+            c.drawLine(rightL + 18f, footerTop, r - 18f, footerTop, mPaint);
+
+            mText.setTextSize(15f);
+            mText.setColor(TEXT_MUTED);
+            char let = (mMapLetter >= 'a' && mMapLetter <= 'z') ? (char) mMapLetter : 'a';
+            c.drawText(String.format(Locale.US, "Frame %d  |  Mods %d  |  Scene %d  |  Map a%03d%c  |  Enc %s",
+                    mFrameCounter, mModCount, mScene, mMapNum, let, encLabel()),
+                    rightL + 18f, footerTop + 24f, mText);
             if (System.currentTimeMillis() < mToastUntilMs && !mToast.isEmpty()) {
                 mText.setColor(SP_GOLD);
-                c.drawText("Last Action: " + mToast, l + 24f, y + 20f, mText);
+                c.drawText("Last Action: " + mToast, rightL + 18f, footerTop + 48f, mText);
+            } else {
+                c.drawText(String.format(Locale.US, "Discoveries: %d/88  |  Total Chests: %d/%d  |  Claims: %d",
+                        mDiscoveries, mChestsOpened, mChestsTotal, mClaimsCount),
+                        rightL + 18f, footerTop + 48f, mText);
             }
         }
 

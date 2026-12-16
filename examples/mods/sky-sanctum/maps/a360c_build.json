@@ -1,0 +1,34 @@
+{
+  "kind": "mld_build",
+  "mesh": "meshes/aether_pinnacle.mesh.json",
+  "ground": {
+    "id": 0,
+    "name": "ground",
+    "cell_size": 16.0,
+    "margin": 16.0
+  },
+  "visual_object": {
+    "id": 1001,
+    "name": "wall"
+  },
+  "objects": [
+    {
+      "id": 3001,
+      "name": "goscript",
+      "position": [0.0, 2.0, -14.0],
+      "rotation": [0.0, 0.0, 0.0],
+      "scale": [15.0, 8.0, 15.0],
+      "params": [4294967295, 0, 0, 0, 0, 0, 0, 0],
+      "hit_volume": "box"
+    },
+    {
+      "id": 6001,
+      "name": "goscript",
+      "position": [0.0, 2.0, 27.0],
+      "rotation": [0.0, 0.0, 0.0],
+      "scale": [10.0, 8.0, 10.0],
+      "params": [0, 0, 0, 0, 0, 0, 0, 0],
+      "hit_volume": "box"
+    }
+  ]
+}

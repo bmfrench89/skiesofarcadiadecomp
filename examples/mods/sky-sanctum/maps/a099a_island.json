@@ -10,6 +10,17 @@
       "scale": [30.0, 30.0, 30.0],
       "params": [4294967295, 0, 0, 0, 0, 0, 0, 0],
       "hit_volume": "box"
+    },
+    {
+      "op": "inject_mesh",
+      "id": 499,
+      "name": "fldIsland",
+      "mesh": "meshes/sanctum_spire.mesh.json",
+      "position": [750.0, 0.0, 2650.0],
+      "rotation": [0.0, 0.0, 0.0],
+      "scale": [1.0, 1.0, 1.0],
+      "params": [0, 0, 0, 0, 0, 0, 0, 0],
+      "inject_collision": false
     }
   ]
 }

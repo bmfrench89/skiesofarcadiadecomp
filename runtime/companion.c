@@ -4,6 +4,7 @@
  * See runtime/companion.h and docs/specs/android-dual-screen.md.
  */
 #include "companion.h"
+#include "companion_maps.h"
 #include "cpu.h"
 #include "menu.h"
 #include "mod.h"
@@ -17,10 +18,16 @@
 #define FIELD_RUNNING 8u
 
 #define FLAG_EVENT    1087u
+#define CREW_FLAG0    1039u
+#define CREW_FLAGS    22u
 #define WORLD_FLAG0   1312u
 #define WORLD_FLAGS   168u /* 12 x 14 world map visited grid */
 #define CHEST_FLAG0   2048u
 #define CHEST_FLAGS   119u /* flags 2048..2166 */
+
+#define BOUNTY_VAR0        100u
+#define BOUNTY_CLAIMED_VAR 108u
+#define KMAP_ACTIVE_ID_ADDR 0x80346DC0u /* r13 - 0x7960, set by fn_800E2924 */
 
 #define CUPIL_FORM_ADDR   0x8030BB22u
 #define ABIRIK_CHAMS_ADDR 0x8030BB23u
@@ -100,11 +107,39 @@ static int compute_event_locked_raw(const uint8_t* mem1, uint32_t scene, uint32_
     return (f1087 != 0u || busy != 0u || (scene == SCENE_FIELD && field_state != FIELD_RUNNING)) ? 1 : 0;
 }
 
+static int lookup_kmap_base(uint32_t map_id, uint16_t active_kmap, uint16_t* out_base)
+{
+    uint32_t i;
+    int found = 0;
+    uint16_t fallback = 0u;
+    for (i = 0; i < SOA_KMAP_ENTRY_COUNT; i++) {
+        if (k_kmap_entries[i].map_id == map_id) {
+            if (active_kmap != 0u && k_kmap_entries[i].kmap_id == active_kmap) {
+                *out_base = k_kmap_entries[i].flag_base;
+                return 1;
+            }
+            if (!found) {
+                fallback = k_kmap_entries[i].flag_base;
+                found = 1;
+            }
+        } else if (k_kmap_entries[i].map_id > map_id) {
+            break;
+        }
+    }
+    if (found) {
+        *out_base = fallback;
+        return 1;
+    }
+    return 0;
+}
+
 /* ---- snapshot producer & tear-free reader ------------------------------ */
 
 void companion_update(const uint8_t* mem1)
 {
     SoaCompanionSnapshot tmp;
+    ModClaimInfo qclaims[SOA_COMPANION_CLAIMS_MAX];
+    int qn;
     uint32_t i, s;
 
     memset(&tmp, 0, sizeof tmp);
@@ -120,6 +155,19 @@ void companion_update(const uint8_t* mem1)
     for (i = 0; i < 4u; i++) tmp.active_party[i] = 0xFFu;
     for (i = 0; i < 6u; i++) tmp.party[i].stone = 0xFFu;
     for (i = 0; i < 12u; i++) tmp.turn_order[i] = -1;
+
+    qn = mod_query_claims(qclaims, (int)SOA_COMPANION_CLAIMS_MAX);
+    if (qn < 0) qn = 0;
+    if (qn > (int)SOA_COMPANION_CLAIMS_MAX) qn = (int)SOA_COMPANION_CLAIMS_MAX;
+    tmp.active_claims_count = (uint8_t)qn;
+    for (i = 0; i < (uint32_t)qn; i++) {
+        memcpy(tmp.mod_claims[i].mod_id, qclaims[i].mod_id, sizeof tmp.mod_claims[i].mod_id);
+        memcpy(tmp.mod_claims[i].claim_name, qclaims[i].claim_name, sizeof tmp.mod_claims[i].claim_name);
+        tmp.mod_claims[i].mod_id[sizeof tmp.mod_claims[i].mod_id - 1u] = '\0';
+        tmp.mod_claims[i].claim_name[sizeof tmp.mod_claims[i].claim_name - 1u] = '\0';
+        tmp.mod_claims[i].flag_id = qclaims[i].flag_id;
+        tmp.mod_claims[i].state = (mem1 && story_flag_raw(mem1, qclaims[i].flag_id)) ? 1u : 0u;
+    }
 
     if (mem1) {
         uint32_t party_bits;
@@ -154,9 +202,57 @@ void companion_update(const uint8_t* mem1)
                 tmp.world_visited_bits[i >> 3] |= (uint8_t)(1u << (i & 7u));
             }
         }
-        if (guest_ok(SOA_STORY_FLAGS, sizeof tmp.kmap_bits)) {
-            memcpy(tmp.kmap_bits, mem1 + (SOA_STORY_FLAGS & MEM_MASK), sizeof tmp.kmap_bits);
+        if (tmp.scene == SCENE_FIELD && tmp.map_num < 500u) {
+            uint32_t map_id = (tmp.map_num << 8) | (uint32_t)tmp.map_letter;
+            if (tmp.sky_mode == 0u) {
+                uint16_t active_kmap = gr16(mem1, KMAP_ACTIVE_ID_ADDR);
+                uint16_t kmap_base = 0u;
+                if (lookup_kmap_base(map_id, active_kmap, &kmap_base)) {
+                    uint16_t explored = 0u;
+                    tmp.has_kmap = 1u;
+                    tmp.kmap_flag_base = kmap_base;
+                    for (i = 0; i < 256u; i++) {
+                        if (story_flag_raw(mem1, (uint32_t)kmap_base + i)) {
+                            tmp.kmap_bits[i >> 3] |= (uint8_t)(1u << (i & 7u));
+                            explored++;
+                        }
+                    }
+                    tmp.kmap_cells_explored = explored;
+                }
+            }
+            for (i = 0; i < SOA_CHEST_MAP_COUNT; i++) {
+                if (k_chest_maps[i].map_id == map_id) {
+                    uint8_t k, cnt = k_chest_maps[i].count;
+                    uint8_t off = k_chest_maps[i].offset;
+                    uint8_t opened = 0u;
+                    tmp.area_chests_total = cnt;
+                    for (k = 0; k < cnt; k++) {
+                        uint32_t idx = k_chest_indices[off + k];
+                        if (story_flag_raw(mem1, CHEST_FLAG0 + idx)) opened++;
+                    }
+                    tmp.area_chests_opened = opened;
+                    break;
+                }
+                if (k_chest_maps[i].map_id > map_id) break;
+            }
         }
+
+        {
+            uint32_t cmask = 0u;
+            uint8_t ccount = 0u;
+            for (i = 0; i < CREW_FLAGS; i++) {
+                if (story_flag_raw(mem1, CREW_FLAG0 + i)) {
+                    cmask |= (1u << i);
+                    ccount++;
+                }
+            }
+            tmp.crew_mask = cmask;
+            tmp.crew_count = ccount;
+        }
+        for (i = 0; i < 8u; i++) {
+            tmp.bounties[i] = gr8(mem1, SOA_STORY_VARS + BOUNTY_VAR0 + i);
+        }
+        tmp.bounties_claimed = gr8(mem1, SOA_STORY_VARS + BOUNTY_CLAIMED_VAR);
 
         party_bits = gr32(mem1, SOA_PARTY_MEMBERS);
         for (i = 0; i < 6u; i++) {

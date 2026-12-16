@@ -560,7 +560,7 @@ def test_sky_sanctum_stages_cleanly_against_extracted_disc(tmp_path: Path):
 
     staged = out_root / "sky-sanctum"
     ft = (staged / "files.txt").read_text(encoding="utf-8").splitlines()
-    assert len(ft) == 24
+    assert len(ft) == 41
     assert "replace battle/epevent.evp gen/battle/epevent.evp" in ft
     assert "replace field/a099a.mld gen/field/a099a.mld" in ft
     assert "add field/a360a.mld gen/field/a360a.mld" in ft
@@ -569,23 +569,49 @@ def test_sky_sanctum_stages_cleanly_against_extracted_disc(tmp_path: Path):
     assert "add field/a360a.ect gen/field/a360a.ect" in ft
     assert "add field/a360b.mld gen/field/a360b.mld" in ft
     assert "add field/me360b.sct gen/field/me360b.sct" in ft
+    assert "add field/a360c.mld gen/field/a360c.mld" in ft
+    assert "add field/me360c.sct gen/field/me360c.sct" in ft
 
-    # Verify all 16 me099*.sct phases were injected
+    # Verify all 16 a099*.mld and me099*.sct phases were staged
+    a099_lines = [ln for ln in ft if "field/a099" in ln]
     me099_lines = [ln for ln in ft if "field/me099" in ln]
+    assert len(a099_lines) == 16
     assert len(me099_lines) == 16
 
-    # Validate generated binaries
+    # Validate generated binaries including T8 3D Spire (a099*) and from-scratch 360c
     a099a = mld.loads((staged / "gen" / "field" / "a099a.mld").read_bytes())
     assert mld.validate(a099a) == []
     assert any(o.id == 4099 and o.name == "fldName" for o in a099a.objects)
+    spire = next(o for o in a099a.objects if o.id == 499 and o.name == "fldIsland")
+    assert spire.position == (750.0, 0.0, 2650.0)
+    assert spire.models[0] is not None
+    spire_nj = mld.inspect_njcm(a099a.model_data, spire.models[0])
+    assert spire_nj["total_vertices"] > 50
 
-    for room in ("a360a.mld", "a360b.mld"):
-        rm = mld.loads((staged / "gen" / "field" / room).read_bytes())
-        assert mld.validate(rm) == []
-        ids = {o.id for o in rm.objects}
-        assert {3001, 6001, 6002} <= ids
+    a360a = mld.loads((staged / "gen" / "field" / "a360a.mld").read_bytes())
+    assert mld.validate(a360a) == []
+    assert {3001, 6001, 6002} <= {o.id for o in a360a.objects}
 
-    for sct_name in ("me360a.sct", "me360b.sct"):
+    a360b = mld.loads((staged / "gen" / "field" / "a360b.mld").read_bytes())
+    assert mld.validate(a360b) == []
+    assert {3001, 6001, 6002, 6003} <= {o.id for o in a360b.objects}
+
+    a360c = mld.loads((staged / "gen" / "field" / "a360c.mld").read_bytes())
+    assert mld.validate(a360c) == []
+    assert a360c.tex_names == []
+    assert {3001, 6001} <= {o.id for o in a360c.objects}
+    c_ground = next(o for o in a360c.objects if o.name == "ground")
+    c_wall = next(o for o in a360c.objects if o.name == "wall")
+    assert c_ground.motions[0] is not None
+    assert c_wall.models[0] is not None
+    grnd_info = mld.inspect_grnd(a360c.model_data, c_ground.motions[0])
+    assert grnd_info["unique_tri_refs"] > 10
+    assert grnd_info["encounter_zones"] == [0]
+    nj_info = mld.inspect_njcm(a360c.model_data, c_wall.models[0])
+    assert nj_info["total_vertices"] > 100
+    assert any(0x2A in (n["model"]["vertex_types"] if n["model"] else []) for n in nj_info["nodes"])
+
+    for sct_name in ("me360a.sct", "me360b.sct", "me360c.sct"):
         rep = sct.validate_script((staged / "gen" / "field" / sct_name).read_bytes())
         assert rep["errors"] == [], (sct_name, rep)
 

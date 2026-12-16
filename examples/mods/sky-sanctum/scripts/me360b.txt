@@ -82,3 +82,29 @@ M06002:
 .end:
     EVENT_UNLOCK
     RETURN
+
+M06003:
+    EVAL (1)
+    EVENT_LOCK
+    ENTER (sys[10])
+    WAIT? (1)
+    DEFMO (sys[10]) (1) (DEF) (1)
+    IF_FLAG 24578 {
+        MSG "A luminous stairway of Moon Stone opens above the Sanctum! Ascend to the Aether Pinnacle?"
+        CHOICE (2) "[Ascend]\n[Stay]"
+        SWITCH (sys[9]) 0->.ascend default->.stay
+    } else {
+        MSG "A sealed celestial conduit. Defeat the Aether Warden to unseal the Aether Pinnacle."
+        GOTO -> .stay
+    }
+.ascend:
+    FADEOUT (30)
+    WAIT? (30)
+    ACTRET (sys[10])
+    WARP "me360c.sct"
+    GOTO -> .done
+.stay:
+    ACTRET (sys[10])
+.done:
+    EVENT_UNLOCK
+    RETURN

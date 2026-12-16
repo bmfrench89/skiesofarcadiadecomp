@@ -40,6 +40,16 @@
       "scale": [8.0, 8.0, 8.0],
       "params": [0, 0, 0, 0, 0, 0, 0, 0],
       "hit_volume": "box"
+    },
+    {
+      "op": "add",
+      "id": 6003,
+      "name": "goscript",
+      "position": [22.0, 1.0, 18.0],
+      "rotation": [0.0, 0.0, 0.0],
+      "scale": [6.0, 6.0, 6.0],
+      "params": [0, 0, 0, 0, 0, 0, 0, 0],
+      "hit_volume": "box"
     }
   ]
 }
