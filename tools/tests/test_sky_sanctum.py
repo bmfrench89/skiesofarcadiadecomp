@@ -20,6 +20,7 @@ sys.path.insert(0, str(ROOT / "tools"))
 
 import evp  # noqa: E402
 import guard  # noqa: E402
+import gvr  # noqa: E402
 import mld  # noqa: E402
 import mod as kit  # noqa: E402
 import sct  # noqa: E402
@@ -536,6 +537,134 @@ def test_sky_sanctum_native_phase_shifting_on_fake_guest(tmp_path: Path):
     ], proc.stdout
 
 
+def test_sky_sanctum_nameplates_header_matches_recipes():
+    mod_src = ROOT / "examples" / "mods" / "sky-sanctum"
+    tex_dir = mod_src / "textures"
+    specs = {
+        "k_warden_nameplate": json.loads(
+            (tex_dir / "warden_nameplate.tex.json").read_text(encoding="utf-8")
+        ),
+        "k_sovereign_nameplate": json.loads(
+            (tex_dir / "sovereign_nameplate.tex.json").read_text(encoding="utf-8")
+        ),
+        "k_pyro_core_nameplate": json.loads(
+            (tex_dir / "pyro_core_nameplate.tex.json").read_text(encoding="utf-8")
+        ),
+        "k_aero_core_nameplate": json.loads(
+            (tex_dir / "aero_core_nameplate.tex.json").read_text(encoding="utf-8")
+        ),
+        "k_cryo_core_nameplate": json.loads(
+            (tex_dir / "cryo_core_nameplate.tex.json").read_text(encoding="utf-8")
+        ),
+        "k_volt_core_nameplate": json.loads(
+            (tex_dir / "volt_core_nameplate.tex.json").read_text(encoding="utf-8")
+        ),
+    }
+    expected = gvr.format_nameplate_c_header(specs)
+    actual = (mod_src / "nameplates.h").read_text(encoding="utf-8")
+    assert actual == expected
+
+
+@pytest.mark.skipif(not HAS_CC, reason="no host C compiler available")
+def test_sky_sanctum_sovereign_x4_synergy_and_nameplate_provider_on_fake_guest(tmp_path: Path):
+    mod_src = ROOT / "examples" / "mods" / "sky-sanctum"
+    staged_mod = tmp_path / "mods" / "sky-sanctum"
+    staged_mod.mkdir(parents=True)
+    ini = (mod_src / "mod.ini").read_text(encoding="utf-8")
+    (staged_mod / "mod.ini").write_text(modkit.swap_sha(ini, modkit.FAKE_SHA), encoding="utf-8")
+    modkit.build_library(staged_mod, mod_src / "mod.c", PROFILE)
+
+    exe, dol = kit.driver(PROFILE)
+
+    boss = 0x80500000
+    c_pyro = 0x80501000
+    c_aero = 0x80502000
+    c_cryo = 0x80503000
+    c_volt = 0x80504000
+    record = 0x80510000
+
+    # Place 5 distinct enemy IDs: slots 4..8 = 249 (Sovereign), 30, 41, 89, 109
+    script = (
+        f"set 803475cc 7 "
+        f"set 80309dd4 {(249 << 16) | 30:08x} "
+        f"set 80309dd8 {(41 << 16) | 89:08x} "
+        f"set 80309ddc {(109 << 16) | 0xFFFF:08x} "
+        f"set 80309df4 {boss:x} set 80309df8 {c_pyro:x} set 80309dfc {c_aero:x} "
+        f"set 80309e00 {c_cryo:x} set 80309e04 {c_volt:x} "
+        f"set {boss + 20:x} {24000:x} set {boss + 24:x} {24000:x} set {boss + 28:x} 0 "
+        f"set {c_pyro + 20:x} {3200:x} set {c_pyro + 24:x} {3200:x} set {c_pyro + 28:x} 0 "
+        f"set {c_aero + 20:x} {3200:x} set {c_aero + 24:x} {3200:x} set {c_aero + 28:x} 0 "
+        f"set {c_cryo + 20:x} {3200:x} set {c_cryo + 24:x} {3200:x} set {c_cryo + 28:x} 0 "
+        f"set {c_volt + 20:x} {3200:x} set {c_volt + 24:x} {3200:x} set {c_volt + 28:x} 0 "
+        f"spawn {boss:x} {record:x} spawn {c_pyro:x} {record:x} spawn {c_aero:x} {record:x} "
+        f"spawn {c_cryo:x} {record:x} spawn {c_volt:x} {record:x} "
+        f"frame drawn "
+        f"get {boss + 40:x} get {boss + 44:x} get {boss + 48:x} "
+        # Nameplates replaced when Sovereign (249) is active
+        f"tex 4059dac6448b7ef7 64 64 tex 279abaef3649ec98 64 64 "
+        # Destroy Pyro Prism Core -> Red multiplier flips from 2 to 18 (0x12)
+        f"set {c_pyro + 20:x} 0 roundend 1 frame drawn "
+        f"get {boss + 40:x} get {boss + 44:x} get {boss + 48:x} "
+        # Destroy remaining 3 Prism Cores -> full vulnerability
+        f"set {c_aero + 20:x} 0 set {c_cryo + 20:x} 0 set {c_volt + 20:x} 0 roundend 2 frame drawn "
+        f"get {boss + 40:x} get {boss + 44:x} get {boss + 48:x} "
+        # Switch out of battle (scene 7 -> 6) and start vanilla Boo (250) + Youjin (248) + Looper (30) fight:
+        f"set 803475cc 6 safe "
+        f"set 803475cc 7 safe "
+        f"set 80309dd4 {(250 << 16) | 248:08x} set 80309dd8 {(30 << 16) | 0xFFFF:08x} "
+        f"tex 4059dac6448b7ef7 64 64 tex e08b382789e17662 64 64 tex 279abaef3649ec98 64 64 "
+        # Activate Aether Warden (247) -> MG119 nameplate swaps cleanly
+        f"set 80309dd4 {(247 << 16) | 0xFFFF:08x} "
+        f"tex e08b382789e17662 64 64 "
+        # Out of battle -> nothing swapped
+        f"set 803475cc 6 tex e08b382789e17662 64 64 "
+    )
+    env = {k: v for k, v in os.environ.items() if not k.startswith("SOA_")}
+    proc = __import__("subprocess").run(
+        [str(exe), str(tmp_path / "mods"), str(dol)],
+        input=script,
+        capture_output=True,
+        text=True,
+        env=env,
+        timeout=60,
+        check=False,
+    )
+    assert proc.returncode == 0, proc.stderr
+    assert "ASTRAL SOVEREIGN  CORES:4/4 [PACV]" in proc.stdout
+    assert "ASTRAL SOVEREIGN  CORES:3/4 [-ACV]" in proc.stdout
+    assert "ASTRAL SOVEREIGN  CORES:0/4 [----]" in proc.stdout
+
+    elems = [
+        ln.split("=", 1)[1]
+        for ln in proc.stdout.splitlines()
+        if ln.startswith(("80500028=", "8050002C=", "80500030="))
+    ]
+    assert elems == [
+        # 4/4 alive: {2, 2}, {2, 4}, {2, 3}
+        "00020002",
+        "00020004",
+        "00020003",
+        # Pyro down (3/4 alive): {2, 18}, {2, 4}, {2, 3}
+        "00020012",
+        "00020004",
+        "00020003",
+        # All 4 down (0/4 alive): {18, 18}, {18, 15}, {18, 15}
+        "00120012",
+        "0012000F",
+        "0012000F",
+    ], proc.stdout
+
+    tex_lines = [ln for ln in proc.stdout.splitlines() if ln.startswith("tex ")]
+    assert len(tex_lines) == 7, tex_lines
+    assert tex_lines[0].startswith("tex replaced 64x64")  # Sovereign (249)
+    assert tex_lines[1].startswith("tex replaced 64x64")  # Pyro Core (30 w/ 249)
+    assert tex_lines[2] == "tex kept (asked)"  # Vanilla Boo (250)
+    assert tex_lines[3] == "tex kept (asked)"  # Vanilla Youjin (248)
+    assert tex_lines[4] == "tex kept (asked)"  # Wild Looper (30 w/o 249)
+    assert tex_lines[5].startswith("tex replaced 64x64")  # Aether Warden (247)
+    assert tex_lines[6] == "tex kept (asked)"  # Out of battle (scene 6)
+
+
 @pytest.mark.skipif(not (ROOT / "extracted").is_dir(), reason="no extracted/ directory here")
 def test_sky_sanctum_stages_cleanly_against_extracted_disc(tmp_path: Path):
     targets = ["host"] if HAS_CC else []
@@ -597,9 +726,9 @@ def test_sky_sanctum_stages_cleanly_against_extracted_disc(tmp_path: Path):
     assert {3001, 6001, 6002, 6003} <= {o.id for o in a360b.objects}
 
     a360c = mld.loads((staged / "gen" / "field" / "a360c.mld").read_bytes())
-    assert mld.validate(a360c) == []
-    assert a360c.tex_names == []
-    assert {3001, 6001} <= {o.id for o in a360c.objects}
+    assert mld.validate(a360c, check_gvr=True) == []
+    assert a360c.tex_names == ["aether_stone", "astral_inlay", "runic_trim", "aether_crystal"]
+    assert {3001, 3002, 6001} <= {o.id for o in a360c.objects}
     c_ground = next(o for o in a360c.objects if o.name == "ground")
     c_wall = next(o for o in a360c.objects if o.name == "wall")
     assert c_ground.motions[0] is not None
@@ -609,6 +738,10 @@ def test_sky_sanctum_stages_cleanly_against_extracted_disc(tmp_path: Path):
     assert grnd_info["encounter_zones"] == [0]
     nj_info = mld.inspect_njcm(a360c.model_data, c_wall.models[0])
     assert nj_info["total_vertices"] > 100
+    assert nj_info["texlist"] == ["aether_stone", "astral_inlay", "aether_crystal", "runic_trim"]
+    assert any(
+        0x41 in (n["model"]["strip_opcodes"] if n["model"] else []) for n in nj_info["nodes"]
+    )
     assert any(0x2A in (n["model"]["vertex_types"] if n["model"] else []) for n in nj_info["nodes"])
 
     for sct_name in ("me360a.sct", "me360b.sct", "me360c.sct"):
@@ -619,6 +752,11 @@ def test_sky_sanctum_stages_cleanly_against_extracted_disc(tmp_path: Path):
     assert 247 in patched_evp.enemies
     assert patched_evp.enemies[247].max_hp == 18000
     assert 250 in patched_evp.events
+    assert 251 in patched_evp.events
+    ev251_ids = [p.id for p in patched_evp.events[251].enemies if p.id != evp.EMPTY_SLOT_U8]
+    assert set(ev251_ids) == {249, 30, 41, 89, 109}
+    for eid in (249, 30, 41, 89, 109):
+        assert eid in patched_evp.enemies
 
     if HAS_CC:
         lib_name = modkit.lib_name(PROFILE)

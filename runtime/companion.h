@@ -14,7 +14,7 @@
 #include <stdint.h>
 
 #define SOA_COMPANION_MAGIC      0x534F4143u /* 'SOAC' */
-#define SOA_COMPANION_ABI        2u
+#define SOA_COMPANION_ABI        3u
 #define SOA_COMPANION_CMD_CAP    32u
 #define SOA_COMPANION_CLAIMS_MAX 12u
 
@@ -60,6 +60,45 @@ typedef struct {
     uint8_t  state;          /* 0 or 1 from story_flag(flag_id) */
     uint8_t  pad;
 } SoaCompanionModClaim;
+
+typedef struct {
+    uint8_t  danger;          /* 0=Safe, 1=Caution, 2=Danger (S+62*p+0x30 / grid+0x89) */
+    uint8_t  crit_flags;      /* bit0=player C!, bit1=enemy C!, bit2=torp/special telegraph */
+    int8_t   first_strike;    /* 1=player first, 0=enemy first, -1=unknown (S+62*p+0x2C) */
+    int8_t   outcome;         /* 0=ongoing, 1=enemy sunk, 2=player sunk (S+62*p+0x2E) */
+    int8_t   player_cmd_type; /* 0..7 action category, -1 unset (S+62*p+0x3A) */
+    int8_t   player_sub_mode; /* 0=Main, 1=Sec, 2=Torp, 3=Special, -1 unset (S+62*p+0x3F) */
+    int8_t   enemy_cmd_type;  /* 0..7 enemy category, -1 unset (S+62*p+0x52) */
+    int8_t   enemy_sub_mode;  /* 3=Special, -1 unset (S+62*p+0x57) */
+    int16_t  player_sub_id;   /* weapon slot / spell / item id (S+62*p+0x40) */
+    int16_t  enemy_sub_id;    /* enemy sub-id (S+62*p+0x58) */
+    int16_t  player_sp_delta; /* S + 0x124 + 0x90*p + 2 */
+    int16_t  enemy_sp_delta;  /* S + 0x5A4 + 0x90*p + 2 */
+    int32_t  player_dmg;      /* S + 0x124 + 0x90*p + 12 */
+    int32_t  enemy_dmg;       /* S + 0x5A4 + 0x90*p + 12 */
+} SoaCompanionShipPhase;
+
+typedef struct {
+    int8_t   char_id;         /* 0..5 character ID, -1 empty (0x803063F0+0x1C6+0x1C*i+0x0B) */
+    uint8_t  level;           /* +0x0C */
+    uint8_t  mp;              /* +0x0E */
+    uint8_t  mp_max;          /* +0x0D */
+    int8_t   cmd_type;        /* 0..7 queued action type, -1 unset (0x80308EA4+5*i+0) */
+    int8_t   cmd_slot;        /* weapon/item/crew slot (0x80308EA4+5*i+2) */
+    int8_t   cmd_param;       /* spell/target param (0x80308EA4+5*i+3) */
+    int8_t   cmd_charge;      /* repeat/charge count (0x80308EA4+5*i+4) */
+} SoaCompanionShipCrewCmd;
+
+typedef struct {
+    int16_t  item_id;         /* +0x12 (-1 empty, 0x1AE Harpoon, 0x1AF MoonStone) */
+    int16_t  atk;             /* +0x16 */
+    int16_t  hit;             /* +0x1A (-1 for Special Cannons) */
+    int8_t   sub_type;        /* +0x14: 0=Main, 1=Sec, 2=Torp, 3=Special, -1=empty */
+    int8_t   element;         /* +0x15: 0..5, 6=None, -1=empty */
+    uint8_t  sp_cost;         /* +0x1F (plus +0x20 when ship+0xFC == 3) */
+    uint8_t  ready;           /* 0=locked/no SP, 1=ready, 2=special armed/ready */
+    char     name[18];        /* NUL-terminated ASCII name from +0x00..+0x10 */
+} SoaCompanionShipWeapon;
 
 typedef struct {
     /* Header (24 bytes, +0..+23) */
@@ -145,13 +184,31 @@ typedef struct {
 
     /* L12i-2 Custom Mod Quest Claims (528 bytes, +664..+1191) */
     SoaCompanionModClaim mod_claims[SOA_COMPANION_CLAIMS_MAX];
+
+    /* L12i-3 Ship Battle 4x4 Tactical Grid, Crew Commands & Cannon Loadout (280 bytes, +1192..+1471) */
+    SoaCompanionShipPhase   ship_phases[4];
+    SoaCompanionShipCrewCmd ship_crew[4];
+    SoaCompanionShipWeapon  ship_weapons[5];
+    int16_t  ship_sp_rem;         /* 0x80306738 + 0x16 */
+    int16_t  ship_special_id;     /* B[268] at 0x80310B28 */
+    int8_t   ship_active_phase;   /* 0..3 from 0x803472B4 (-1 if inactive) */
+    uint8_t  ship_phase_count;    /* 0..4 from 0x803472D0 */
+    int8_t   ship_wheel_state;    /* 0..16 from 0x80306738 + 0 */
+    int8_t   ship_wheel_slot;     /* 0..3 from 0x80306738 + 2 */
+    uint8_t  ship_special_switch; /* B[266] at 0x80310B26 (0=locked, 1=player, 3=enemy) */
+    int8_t   ship_torpedo_turns;  /* 0..6 from 0x80346F20->+0x24->+0x5D (-1 none) */
+    uint8_t  ship_crit_switch;    /* B[269] at 0x80310B29 */
+    uint8_t  pad6;
 } SoaCompanionSnapshot;
 
 #if defined(__STDC_VERSION__) && __STDC_VERSION__ >= 201112L
 _Static_assert(sizeof(SoaCompanionPartyMember) == 12, "SoaCompanionPartyMember must be 12 bytes");
 _Static_assert(sizeof(SoaCompanionActor) == 32, "SoaCompanionActor must be 32 bytes");
 _Static_assert(sizeof(SoaCompanionModClaim) == 44, "SoaCompanionModClaim must be 44 bytes");
-_Static_assert(sizeof(SoaCompanionSnapshot) == 1192, "SoaCompanionSnapshot must be 1192 bytes");
+_Static_assert(sizeof(SoaCompanionShipPhase) == 24, "SoaCompanionShipPhase must be 24 bytes");
+_Static_assert(sizeof(SoaCompanionShipCrewCmd) == 8, "SoaCompanionShipCrewCmd must be 8 bytes");
+_Static_assert(sizeof(SoaCompanionShipWeapon) == 28, "SoaCompanionShipWeapon must be 28 bytes");
+_Static_assert(sizeof(SoaCompanionSnapshot) == 1472, "SoaCompanionSnapshot must be 1472 bytes");
 #endif
 
 void companion_init(void);

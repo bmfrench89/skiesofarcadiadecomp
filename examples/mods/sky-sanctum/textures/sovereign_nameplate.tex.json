@@ -1,0 +1,13 @@
+{
+  "kind": "nameplate",
+  "width": 64,
+  "height": 64,
+  "format": "rgb5a3",
+  "text": "ASTRAL SOVEREIGN",
+  "emblem": "sovereign",
+  "accent_color": "#C478FF",
+  "secondary_color": "#FFE87A",
+  "text_color": "#FFFFFF",
+  "text_bottom_color": "#F0D8FF",
+  "outline_color": "#100820"
+}

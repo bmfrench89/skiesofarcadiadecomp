@@ -1,0 +1,11 @@
+{
+  "kind": "starfield_inlay",
+  "width": 128,
+  "height": 128,
+  "format": "rgb5a3",
+  "seed": 3602,
+  "bg_color": "#12244C",
+  "ring_color": "#FFE078",
+  "star_color": "#96F4FF",
+  "rays": 8
+}

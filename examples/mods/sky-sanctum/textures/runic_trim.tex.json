@@ -1,0 +1,9 @@
+{
+  "kind": "runic_trim",
+  "width": 64,
+  "height": 64,
+  "format": "rgb565",
+  "stone_color": "#26395E",
+  "gold_color": "#F0CA68",
+  "glow_color": "#6AE8FF"
+}

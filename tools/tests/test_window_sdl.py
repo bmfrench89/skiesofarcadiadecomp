@@ -56,7 +56,10 @@ DRIVER = r"""
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include "clock.h"
 #include "gxr.h"
+#include "gxv.h"
+#include "menu.h"
 #include "plat.h"
 
 void window_start(void);
@@ -75,6 +78,10 @@ const uint8_t* gxr_screen(int* w, int* h) { *w = 640; *h = 480; return g_screen;
 static long g_taken;
 int gxr_interp(void) { return 0; }
 void gxr_interp_show(int on) { (void)on; }
+int gxr_interp_display(void) { return 0; }
+void gxr_interp_rate(unsigned hz) { (void)hz; }
+int gxr_interp_running(void) { return 0; }
+int gxr_interp_cap(void) { return 0; }
 long gxr_ring_missed(void) { return 0; }
 void gxr_ring_enable(void) {}
 int gxr_ring_take(GxrShown* f)
@@ -103,7 +110,37 @@ void menu_open(void) {}
 void menu_set_state(int fullscreen, int turbo) { (void)fullscreen; (void)turbo; }
 int menu_input(int key) { (void)key; return 0; }
 void menu_draw(uint8_t* bgra, int w, int h, int stride) { (void)bgra; (void)w; (void)h; (void)stride; }
+int menu_draw_overlay(uint8_t* bgra, int w, int h, int stride) { (void)bgra; (void)w; (void)h; (void)stride; return 0; }
+int menu_draw_overlay_over(uint8_t* bgra, int w, int h, int stride) { (void)bgra; (void)w; (void)h; (void)stride; return 0; }
+void menu_notice(const char* text, unsigned ms) { (void)text; (void)ms; }
 void savenow_request(void) {} /* savenow.c (M7a): the menu's Save now */
+/* the GPU backend (V8): off here, so SDL presents the frame */
+int gxv_running(void) { return 0; }
+int gxv_present_open(void* hinstance, void* native_window, int w, int h, char* why, size_t cap)
+{
+    (void)hinstance; (void)native_window; (void)w; (void)h; (void)why; (void)cap;
+    return 0;
+}
+int gxv_present(int fresh, unsigned interval, int mode, double blend, int* shown_w, int* shown_h)
+{
+    (void)fresh; (void)interval; (void)mode; (void)blend; (void)shown_w; (void)shown_h;
+    return 0;
+}
+void gxv_present_interp(unsigned refreshes) { (void)refreshes; }
+void gxv_present_interp_counts(unsigned long long* mid, unsigned long long* cut, unsigned long long* none)
+{
+    if (mid) *mid = 0;
+    if (cut) *cut = 0;
+    if (none) *none = 0;
+}
+int gxv_screen_fresh(void) { return 0; }
+void gxv_present_display(unsigned hz) { (void)hz; }
+void gxv_on_publish(void (*fn)(void)) { (void)fn; }
+void gxv_present_resize(int w, int h) { (void)w; (void)h; }
+int gxv_present_filters(const PicTables* t) { (void)t; return 0; }
+void gxv_present_overlay(int (*fn)(uint8_t* bgra, int w, int h, int stride)) { (void)fn; }
+int gxv_present_picture(int* x, int* y, int* w, int* h) { (void)x; (void)y; (void)w; (void)h; return 0; }
+void gxv_present_suspend(void) {}
 
 static void frames(int n)
 {

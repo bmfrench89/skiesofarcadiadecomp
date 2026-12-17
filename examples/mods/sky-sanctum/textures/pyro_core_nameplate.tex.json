@@ -1,0 +1,13 @@
+{
+  "kind": "nameplate",
+  "width": 64,
+  "height": 64,
+  "format": "rgb5a3",
+  "text": "PYRO PRISM CORE",
+  "emblem": "crystal",
+  "accent_color": "#FF5A3C",
+  "secondary_color": "#FFD880",
+  "text_color": "#FFFFFF",
+  "text_bottom_color": "#FFD8C8",
+  "outline_color": "#180808"
+}

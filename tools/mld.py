@@ -59,6 +59,7 @@ ROOT = Path(__file__).resolve().parents[1]
 if str(Path(__file__).parent) not in sys.path:
     sys.path.insert(0, str(Path(__file__).parent))
 
+import gvr  # noqa: E402
 from soa import aklz  # noqa: E402
 from soa import disc as disc_mod  # noqa: E402
 
@@ -224,6 +225,163 @@ def parse_tex_directory_names(tex_data: bytes) -> list[str]:
         raw_name = tex_data[base : base + TEX_NAME_LEN].split(b"\x00", 1)[0]
         names.append(raw_name.decode("ascii", errors="replace"))
     return names
+
+
+def parse_tex_directory(tex_data: bytes) -> list[tuple[str, bytes]]:
+    """Decode ``[tex_list_offset, end)`` into ``[(name, gvr_bytes), ...]``."""
+    if len(tex_data) < 4:
+        return []
+    count = struct.unpack_from(">I", tex_data, 0)[0]
+    dir_end = 4 + count * TEX_DIR_ENTRY_SIZE
+    if dir_end > len(tex_data):
+        raise MldError(
+            f"texture directory count={count} overflows tex_data (len=0x{len(tex_data):x})"
+        )
+    if count == 0:
+        return []
+    cur = dir_end
+    while cur < len(tex_data) and tex_data[cur] == 0:
+        cur += 1
+    out: list[tuple[str, bytes]] = []
+    for k in range(count):
+        base = 4 + k * TEX_DIR_ENTRY_SIZE
+        raw_name = tex_data[base : base + TEX_NAME_LEN].split(b"\x00", 1)[0]
+        name = raw_name.decode("ascii", errors="replace")
+        _u0, _u1, sz = struct.unpack_from(">III", tex_data, base + TEX_NAME_LEN)
+        if sz == 0 or cur + sz > len(tex_data):
+            raise MldError(
+                f"texture[{k}] {name!r} size={sz} at 0x{cur:x} overflows tex_data "
+                f"(len=0x{len(tex_data):x})"
+            )
+        out.append((name, tex_data[cur : cur + sz]))
+        cur += sz
+    return out
+
+
+def build_tex_data(entries: Sequence[tuple[str, bytes]], *, validate_gvr: bool = True) -> bytes:
+    """Serialize ``[(name, gvr_bytes), ...]`` into a ``[tex_list_offset, end)`` block."""
+    if not entries:
+        return struct.pack(">I", 0) + b"\x00" * (ALIGN_BYTES - 4)
+    buf = bytearray(struct.pack(">I", len(entries)))
+    seen_low: set[str] = set()
+    blobs: list[bytes] = []
+    for idx, (name, raw_gvr) in enumerate(entries):
+        nb = name.encode("ascii")
+        if not nb or len(nb) >= TEX_NAME_LEN:
+            raise MldError(
+                f"texture[{idx}] name {name!r} must be 1..{TEX_NAME_LEN - 1} ASCII bytes"
+            )
+        low = name.lower()
+        if low in seen_low:
+            raise MldConflictError(f"duplicate texture name {name!r} in MLD tex_data")
+        seen_low.add(low)
+        if validate_gvr:
+            try:
+                gvr.parse_gvr_header(raw_gvr)
+            except gvr.GvrError as exc:
+                raise MldError(f"texture[{idx}] {name!r} invalid GVR payload: {exc}") from exc
+        elif not raw_gvr:
+            raise MldError(f"texture[{idx}] {name!r} has empty payload")
+        buf.extend(nb + b"\x00" * (TEX_NAME_LEN - len(nb)))
+        buf.extend(struct.pack(">III", 0, 0x80000000, len(raw_gvr)))
+        blobs.append(raw_gvr)
+    pad_len = _align_up(len(buf), ALIGN_BYTES) - len(buf)
+    if pad_len:
+        buf.extend(b"\x00" * pad_len)
+    for blob in blobs:
+        buf.extend(blob)
+    return bytes(buf)
+
+
+def replace_texture_in_tex_data(tex_data: bytes, target: str | int, new_gvr: bytes) -> bytes:
+    """Replace an embedded GVR texture by name or index inside an NMLD ``tex_data`` block."""
+    entries = parse_tex_directory(tex_data)
+    if not entries:
+        raise MldError("MLD contains no embedded textures to replace")
+    hit_idx: int | None = None
+    if isinstance(target, int):
+        if not (0 <= target < len(entries)):
+            raise MldError(f"texture index {target} out of range 0..{len(entries) - 1}")
+        hit_idx = target
+    else:
+        want = str(target).lower()
+        for i, (nm, _) in enumerate(entries):
+            if nm.lower() == want:
+                hit_idx = i
+                break
+        if hit_idx is None:
+            raise MldError(f"texture {target!r} not found in MLD")
+    entries[hit_idx] = (entries[hit_idx][0], new_gvr)
+    return build_tex_data(entries)
+
+
+def replace_texture(
+    target_mld: MldFile | bytes,
+    target: str | int,
+    new_gvr: bytes,
+) -> MldFile | bytes:
+    """Replace an embedded GVR texture inside an NMLD or raw/AKLZ bchara MLD container."""
+    try:
+        gvr.parse_gvr_header(new_gvr)
+    except gvr.GvrError as exc:
+        raise MldError(f"invalid replacement GVR payload: {exc}") from exc
+
+    if isinstance(target_mld, MldFile):
+        new_tex = replace_texture_in_tex_data(target_mld.tex_data, target, new_gvr)
+        return loads(
+            dumps(
+                MldFile(
+                    objects=copy.deepcopy(target_mld.objects),
+                    model_data=target_mld.model_data,
+                    tex_data=new_tex,
+                    meta_padding=target_mld.meta_padding,
+                )
+            )
+        )
+
+    raw = aklz.maybe_decompress(bytes(target_mld))
+    if len(raw) >= HEADER_SIZE and raw[0x14:0x18] == MAGIC:
+        mf = loads(raw)
+        new_tex = replace_texture_in_tex_data(mf.tex_data, target, new_gvr)
+        return dumps(
+            MldFile(
+                objects=mf.objects,
+                model_data=mf.model_data,
+                tex_data=new_tex,
+                meta_padding=mf.meta_padding,
+            )
+        )
+
+    # Non-NMLD (e.g. battle/bchara MG/MB MLD): locate embedded GCIX/GVRT by index and swap
+    # in place when byte lengths match so internal offset tables stay invariant.
+    if not isinstance(target, int):
+        raise MldError("non-NMLD container texture replacement requires integer GVR index")
+    spans: list[tuple[int, int]] = []
+    pos = 0
+    while True:
+        gvrt_off = raw.find(b"GVRT", pos)
+        if gvrt_off < 0:
+            break
+        start = gvrt_off
+        if gvrt_off >= 16 and raw[gvrt_off - 16 : gvrt_off - 12] in (b"GCIX", b"GBIX"):
+            start = gvrt_off - 16
+        elif gvrt_off >= 12 and raw[gvrt_off - 12 : gvrt_off - 8] in (b"GCIX", b"GBIX"):
+            start = gvrt_off - 12
+        dsz = struct.unpack_from("<I", raw, gvrt_off + 4)[0]
+        end = gvrt_off + 8 + dsz
+        if end <= len(raw):
+            spans.append((start, end))
+        pos = gvrt_off + 4
+    if not (0 <= target < len(spans)):
+        raise MldError(f"GVR index {target} out of range (found {len(spans)} GVRT chunk(s))")
+    s0, s1 = spans[target]
+    if len(new_gvr) != (s1 - s0):
+        raise MldError(
+            f"in-place bchara GVR[{target}] length mismatch: old={s1 - s0}B new={len(new_gvr)}B"
+        )
+    out = bytearray(raw)
+    out[s0:s1] = new_gvr
+    return bytes(out)
 
 
 def loads(raw_data: bytes) -> MldFile:
@@ -490,7 +648,7 @@ def dumps(mld: MldFile) -> bytes:
     return header + bytes(entry_table) + bytes(meta_buf) + pad + mld.model_data + mld.tex_data
 
 
-def validate(mld: MldFile) -> list[str]:
+def validate(mld: MldFile, *, check_gvr: bool = False) -> list[str]:
     """Validate structural invariants of an :class:`MldFile`. Returns error strings."""
     errors: list[str] = []
     if mld.magic != MAGIC:
@@ -522,7 +680,13 @@ def validate(mld: MldFile) -> list[str]:
                 if rel is not None and not (0 <= rel < len(mld.model_data)):
                     errors.append(f"object[{i}].{kind}[{k}] rel=0x{rel:x} outside model_data")
     try:
-        parse_tex_directory_names(mld.tex_data)
+        entries = parse_tex_directory(mld.tex_data)
+        for idx_t, (tname, tblob) in enumerate(entries):
+            if check_gvr or tblob[:4] in (b"GCIX", b"GBIX", b"GVRT"):
+                try:
+                    gvr.parse_gvr_header(tblob)
+                except gvr.GvrError as exc:
+                    errors.append(f"tex_data[{idx_t}] {tname!r}: {exc}")
     except MldError as exc:
         errors.append(str(exc))
     return errors
@@ -713,7 +877,7 @@ VALID_COLLISION_MODES = ("none", "floor", "wall", "both")
 
 @dataclass(frozen=True)
 class MeshMaterial:
-    """Material settings for a textureless vertex-lit Ninja Chunk part."""
+    """Material settings for a Ninja Chunk part (vertex-lit or UV-textured)."""
 
     name: str = "default"
     diffuse: tuple[int, int, int, int] = (255, 255, 255, 255)
@@ -721,6 +885,11 @@ class MeshMaterial:
     unlit: bool = False
     double_sided: bool = False
     translucent: bool = False
+    texture: str | None = None
+    wrap_u: str = "repeat"
+    wrap_v: str = "repeat"
+    filter_mode: str = "bilinear"
+    uv_scale: int = 256
 
 
 @dataclass
@@ -748,6 +917,7 @@ class MeshData:
 
     name: str = "custom_mesh"
     parts: list[MeshPart] = field(default_factory=list)
+    textures: dict[str, bytes] = field(default_factory=dict)
 
 
 def _clamp_u8(val: float) -> int:
@@ -887,6 +1057,10 @@ def _resolve_mesh_path(path_arg: str | Path, *, base_dir: Path | None = None) ->
     return cand
 
 
+VALID_WRAP_MODES = ("repeat", "clamp", "mirror")
+VALID_FILTER_MODES = ("bilinear", "nearest")
+
+
 def _parse_material(spec: Any, registry: Mapping[str, MeshMaterial] | None = None) -> MeshMaterial:
     if spec is None:
         return MeshMaterial()
@@ -899,6 +1073,22 @@ def _parse_material(spec: Any, registry: Mapping[str, MeshMaterial] | None = Non
     diff = _parse_rgba(spec.get("diffuse", spec.get("color")), (255, 255, 255, 255))
     amb = _parse_rgba(spec.get("ambient"), (255, 255, 255, 255))
     translucent = bool(spec.get("translucent", diff[3] < 255))
+    raw_tex = spec.get("texture")
+    tex_name: str | None = None
+    if raw_tex is not None and str(raw_tex).strip():
+        tex_name = str(raw_tex).strip()
+        if len(tex_name.encode("ascii")) >= TEX_NAME_LEN:
+            raise MldError(f"material texture name {tex_name!r} exceeds {TEX_NAME_LEN - 1} bytes")
+    wrap_u = str(spec.get("wrap_u", spec.get("wrap", "repeat"))).lower()
+    wrap_v = str(spec.get("wrap_v", spec.get("wrap", "repeat"))).lower()
+    if wrap_u not in VALID_WRAP_MODES or wrap_v not in VALID_WRAP_MODES:
+        raise MldError(f"invalid wrap mode ({wrap_u!r}, {wrap_v!r}); expected {VALID_WRAP_MODES}")
+    filter_mode = str(spec.get("filter", spec.get("filter_mode", "bilinear"))).lower()
+    if filter_mode not in VALID_FILTER_MODES:
+        raise MldError(f"invalid filter mode {filter_mode!r}; expected {VALID_FILTER_MODES}")
+    uv_scale = int(spec.get("uv_scale", 256))
+    if uv_scale not in (256, 1024):
+        raise MldError(f"material uv_scale must be 256 or 1024, got {uv_scale}")
     return MeshMaterial(
         name=str(spec.get("name", "material")),
         diffuse=diff,
@@ -906,6 +1096,11 @@ def _parse_material(spec: Any, registry: Mapping[str, MeshMaterial] | None = Non
         unlit=bool(spec.get("unlit", False)),
         double_sided=bool(spec.get("double_sided", False)),
         translucent=translucent,
+        texture=tex_name,
+        wrap_u=wrap_u,
+        wrap_v=wrap_v,
+        filter_mode=filter_mode,
+        uv_scale=uv_scale,
     )
 
 
@@ -922,6 +1117,12 @@ def _append_flat_quad(
     c1: tuple[int, int, int, int],
     c2: tuple[int, int, int, int],
     c3: tuple[int, int, int, int],
+    *,
+    uvs: list[tuple[float, float]] | None = None,
+    uv0: tuple[float, float] = (0.0, 1.0),
+    uv1: tuple[float, float] = (1.0, 1.0),
+    uv2: tuple[float, float] = (1.0, 0.0),
+    uv3: tuple[float, float] = (0.0, 0.0),
 ) -> None:
     """Append CCW quad (p0, p1, p2, p3) with shared crisp flat normal."""
     n = _normalize(_cross(p0, p1, p2))
@@ -929,6 +1130,8 @@ def _append_flat_quad(
     verts.extend((p0, p1, p2, p3))
     norms.extend((n, n, n, n))
     cols.extend((c0, c1, c2, c3))
+    if uvs is not None:
+        uvs.extend((uv0, uv1, uv2, uv3))
     tris.append((base, base + 1, base + 2))
     tris.append((base, base + 2, base + 3))
 
@@ -944,21 +1147,42 @@ def _append_flat_tri(
     c0: tuple[int, int, int, int],
     c1: tuple[int, int, int, int],
     c2: tuple[int, int, int, int],
+    *,
+    uvs: list[tuple[float, float]] | None = None,
+    uv0: tuple[float, float] = (0.0, 1.0),
+    uv1: tuple[float, float] = (1.0, 1.0),
+    uv2: tuple[float, float] = (0.5, 0.0),
 ) -> None:
     n = _normalize(_cross(p0, p1, p2))
     base = len(verts)
     verts.extend((p0, p1, p2))
     norms.extend((n, n, n))
     cols.extend((c0, c1, c2))
+    if uvs is not None:
+        uvs.extend((uv0, uv1, uv2))
     tris.append((base, base + 1, base + 2))
+
+
+def _parse_uv_tile(raw: Any) -> tuple[float, float]:
+    if raw is None:
+        return (1.0, 1.0)
+    if isinstance(raw, (int, float)):
+        v = float(raw)
+        return (v, v)
+    if isinstance(raw, (list, tuple)) and len(raw) == 2:
+        return (float(raw[0]), float(raw[1]))
+    raise MldError(f"uv_tile must be a number or [u, v], got {raw!r}")
 
 
 def _build_primitive_geometry(
     spec: Mapping[str, Any],
+    *,
+    with_uvs: bool = False,
 ) -> tuple[
     list[tuple[float, float, float]],
     list[tuple[float, float, float]],
     list[tuple[int, int, int, int]] | None,
+    list[tuple[float, float]] | None,
     list[tuple[int, int, int]],
 ]:
     kind = str(spec["primitive"]).strip().lower()
@@ -971,6 +1195,8 @@ def _build_primitive_geometry(
         k in spec
         for k in ("color", "top_color", "bottom_color", "side_color", "center_color", "edge_color")
     )
+    tu, tv = _parse_uv_tile(spec.get("uv_tile"))
+    uv_buf: list[tuple[float, float]] | None = [] if with_uvs else None
 
     verts: list[tuple[float, float, float]] = []
     norms: list[tuple[float, float, float]] = []
@@ -989,6 +1215,13 @@ def _build_primitive_geometry(
         x0, x1 = cx - hx, cx + hx
         y0, y1 = cy - hy, cy + hy
         z0, z1 = cz - hz, cz + hz
+        q_uv = {
+            "uvs": uv_buf,
+            "uv0": (0.0, tv),
+            "uv1": (tu, tv),
+            "uv2": (tu, 0.0),
+            "uv3": (0.0, 0.0),
+        }
         # Six outward-facing CCW quads
         _append_flat_quad(
             verts,
@@ -1003,6 +1236,7 @@ def _build_primitive_geometry(
             top_col,
             top_col,
             top_col,
+            **q_uv,
         )  # +Y
         _append_flat_quad(
             verts,
@@ -1017,6 +1251,7 @@ def _build_primitive_geometry(
             bot_col,
             bot_col,
             bot_col,
+            **q_uv,
         )  # -Y
         _append_flat_quad(
             verts,
@@ -1031,6 +1266,7 @@ def _build_primitive_geometry(
             side_col,
             top_col,
             top_col,
+            **q_uv,
         )  # +Z
         _append_flat_quad(
             verts,
@@ -1045,6 +1281,7 @@ def _build_primitive_geometry(
             side_col,
             top_col,
             top_col,
+            **q_uv,
         )  # -Z
         _append_flat_quad(
             verts,
@@ -1059,6 +1296,7 @@ def _build_primitive_geometry(
             side_col,
             top_col,
             top_col,
+            **q_uv,
         )  # +X
         _append_flat_quad(
             verts,
@@ -1073,6 +1311,7 @@ def _build_primitive_geometry(
             side_col,
             top_col,
             top_col,
+            **q_uv,
         )  # -X
 
     elif kind in ("platform", "octagon", "disc", "cylinder", "pillar", "cone"):
@@ -1115,10 +1354,21 @@ def _build_primitive_geometry(
             for i in range(segs)
         ]
 
+        def cap_uv(pt: tuple[float, float, float], r_cap: float) -> tuple[float, float]:
+            denom = max(1e-6, 2.0 * r_cap)
+            return (
+                ((pt[0] - cx) / denom + 0.5) * tu,
+                ((pt[2] - cz) / denom + 0.5) * tv,
+            )
+
+        side_uv_tile = _parse_uv_tile(spec.get("side_uv_tile", spec.get("uv_tile")))
+        stu, stv = side_uv_tile
+
         # Note: cos(t), sin(t) advances CW viewed from +Y (since +X right, +Z down-screen),
         # so (center, ring[(i+1)%n], ring[i]) produces +Y outward CCW normal!
         if caps and r_top > 1e-6:
             c_top = (cx, y_top, cz)
+            uv_c = cap_uv(c_top, r_top)
             for i in range(segs):
                 ni = (i + 1) % segs
                 _append_flat_tri(
@@ -1132,9 +1382,14 @@ def _build_primitive_geometry(
                     center_col,
                     edge_col,
                     edge_col,
+                    uvs=uv_buf,
+                    uv0=uv_c,
+                    uv1=cap_uv(top_ring[ni], r_top),
+                    uv2=cap_uv(top_ring[i], r_top),
                 )
         if caps and r_bot > 1e-6:
             c_bot = (cx, y_bot, cz)
+            uv_cb = cap_uv(c_bot, r_bot)
             for i in range(segs):
                 ni = (i + 1) % segs
                 _append_flat_tri(
@@ -1148,10 +1403,16 @@ def _build_primitive_geometry(
                     bot_col,
                     bot_col,
                     bot_col,
+                    uvs=uv_buf,
+                    uv0=uv_cb,
+                    uv1=cap_uv(bot_ring[i], r_bot),
+                    uv2=cap_uv(bot_ring[ni], r_bot),
                 )
         # Side skirt (CCW outward)
         for i in range(segs):
             ni = (i + 1) % segs
+            u0_s = (i / segs) * stu
+            u1_s = ((i + 1) / segs) * stu
             if r_top <= 1e-6:
                 _append_flat_tri(
                     verts,
@@ -1164,6 +1425,10 @@ def _build_primitive_geometry(
                     bot_col,
                     bot_col,
                     top_col,
+                    uvs=uv_buf,
+                    uv0=(u0_s, stv),
+                    uv1=(u1_s, stv),
+                    uv2=(0.5 * (u0_s + u1_s), 0.0),
                 )
             elif r_bot <= 1e-6:
                 _append_flat_tri(
@@ -1177,6 +1442,10 @@ def _build_primitive_geometry(
                     top_col,
                     top_col,
                     bot_col,
+                    uvs=uv_buf,
+                    uv0=(u1_s, 0.0),
+                    uv1=(u0_s, 0.0),
+                    uv2=(0.5 * (u0_s + u1_s), stv),
                 )
             else:
                 _append_flat_quad(
@@ -1192,6 +1461,11 @@ def _build_primitive_geometry(
                     side_col,
                     edge_col,
                     edge_col,
+                    uvs=uv_buf,
+                    uv0=(u0_s, stv),
+                    uv1=(u1_s, stv),
+                    uv2=(u1_s, 0.0),
+                    uv3=(u0_s, 0.0),
                 )
 
     elif kind in ("crystal_spire", "obelisk", "pyramid"):
@@ -1228,6 +1502,7 @@ def _build_primitive_geometry(
 
         for i in range(segs):
             ni = (i + 1) % segs
+            u0_c, u1_c = (i / segs) * tu, ((i + 1) / segs) * tu
             _append_flat_quad(
                 verts,
                 norms,
@@ -1241,9 +1516,27 @@ def _build_primitive_geometry(
                 bot_col,
                 mid_col,
                 mid_col,
+                uvs=uv_buf,
+                uv0=(u0_c, tv),
+                uv1=(u1_c, tv),
+                uv2=(u1_c, tv * 0.45),
+                uv3=(u0_c, tv * 0.45),
             )
             _append_flat_tri(
-                verts, norms, cols, tris, mid_ring[i], mid_ring[ni], tip, mid_col, mid_col, top_col
+                verts,
+                norms,
+                cols,
+                tris,
+                mid_ring[i],
+                mid_ring[ni],
+                tip,
+                mid_col,
+                mid_col,
+                top_col,
+                uvs=uv_buf,
+                uv0=(u0_c, tv * 0.45),
+                uv1=(u1_c, tv * 0.45),
+                uv2=(0.5 * (u0_c + u1_c), 0.0),
             )
             if kind == "crystal_spire" or bool(spec.get("pointed_bottom", kind == "crystal_spire")):
                 bot_tip = (cx, y_bot - h * 0.35, cz)
@@ -1258,6 +1551,10 @@ def _build_primitive_geometry(
                     bot_col,
                     bot_col,
                     top_col,
+                    uvs=uv_buf,
+                    uv0=(u1_c, 0.0),
+                    uv1=(u0_c, 0.0),
+                    uv2=(0.5 * (u0_c + u1_c), tv),
                 )
             else:
                 _append_flat_tri(
@@ -1271,6 +1568,10 @@ def _build_primitive_geometry(
                     bot_col,
                     bot_col,
                     bot_col,
+                    uvs=uv_buf,
+                    uv0=(0.5 * tu, 0.5 * tv),
+                    uv1=(u0_c, tv),
+                    uv2=(u1_c, tv),
                 )
 
     elif kind in ("octahedron", "diamond"):
@@ -1284,10 +1585,36 @@ def _build_primitive_geometry(
         for i in range(4):
             ni = (i + 1) % 4
             _append_flat_tri(
-                verts, norms, cols, tris, ring[i], ring[ni], top, mid_col, mid_col, top_col
+                verts,
+                norms,
+                cols,
+                tris,
+                ring[i],
+                ring[ni],
+                top,
+                mid_col,
+                mid_col,
+                top_col,
+                uvs=uv_buf,
+                uv0=(0.0, tv),
+                uv1=(tu, tv),
+                uv2=(0.5 * tu, 0.0),
             )
             _append_flat_tri(
-                verts, norms, cols, tris, ring[ni], ring[i], bot, mid_col, mid_col, bot_col
+                verts,
+                norms,
+                cols,
+                tris,
+                ring[ni],
+                ring[i],
+                bot,
+                mid_col,
+                mid_col,
+                bot_col,
+                uvs=uv_buf,
+                uv0=(tu, 0.0),
+                uv1=(0.0, 0.0),
+                uv2=(0.5 * tu, tv),
             )
 
     elif kind == "stairs":
@@ -1306,7 +1633,7 @@ def _build_primitive_geometry(
             sy1 = sy0 + step_h
             sz0 = hz0 + s_idx * step_d
             sz1 = sz0 + step_d
-            box_verts, box_norms, box_cols, box_tris = _build_primitive_geometry(
+            box_verts, box_norms, box_cols, box_uvs, box_tris = _build_primitive_geometry(
                 {
                     "primitive": "box",
                     "center": (cx, (base_y + sy1) * 0.5, (sz0 + sz1) * 0.5),
@@ -1315,7 +1642,9 @@ def _build_primitive_geometry(
                     "bottom_color": bot_col,
                     "side_color": side_col,
                     "color": base_col,
-                }
+                    "uv_tile": (tu, tv),
+                },
+                with_uvs=with_uvs,
             )
             rot_deg = {"+z": 0.0, "-z": 180.0, "+x": -90.0, "-x": 90.0}.get(direction, 0.0)
             v_off = len(verts)
@@ -1330,12 +1659,38 @@ def _build_primitive_geometry(
                     norms.append(bn)
             if box_cols is not None:
                 cols.extend(box_cols)
+            if uv_buf is not None and box_uvs is not None:
+                uv_buf.extend(box_uvs)
             tris.extend((a + v_off, b + v_off, c + v_off) for a, b, c in box_tris)
         _ = hx
     else:
         raise MldError(f"unsupported procedural primitive {kind!r}")
 
-    return verts, norms, (cols if use_colors else None), tris
+    return verts, norms, (cols if use_colors else None), uv_buf, tris
+
+
+def _compile_texture_map(raw_textures: Any, *, base_dir: Path | None = None) -> dict[str, bytes]:
+    if raw_textures is None:
+        return {}
+    if not isinstance(raw_textures, Mapping):
+        raise MldError("textures mapping must be a JSON object")
+    out: dict[str, bytes] = {}
+    for t_name, t_spec in raw_textures.items():
+        nm = str(t_name).strip()
+        if not nm or len(nm.encode("ascii")) >= TEX_NAME_LEN:
+            raise MldError(f"texture name {t_name!r} must be 1..{TEX_NAME_LEN - 1} ASCII bytes")
+        try:
+            if isinstance(t_spec, (str, Path)):
+                path = _resolve_mesh_path(t_spec, base_dir=base_dir)
+                doc = json.loads(path.read_text(encoding="utf-8"))
+                out[nm] = gvr.build_from_spec(doc, base_dir=path.parent)
+            elif isinstance(t_spec, Mapping):
+                out[nm] = gvr.build_from_spec(t_spec, base_dir=base_dir)
+            else:
+                raise MldError(f"texture {nm!r}: expected recipe dict or path to .gvr.json")
+        except (gvr.GvrError, json.JSONDecodeError) as exc:
+            raise MldError(f"texture {nm!r}: {exc}") from exc
+    return out
 
 
 def _parse_json_part(
@@ -1358,8 +1713,15 @@ def _parse_json_part(
     visible = bool(spec.get("visible", True))
 
     if "primitive" in spec:
-        verts, norms, cols, tris = _build_primitive_geometry(spec)
-        uvs = None
+        want_uvs = mat.texture is not None or "uv_tile" in spec or "uvs" in spec
+        verts, norms, cols, prim_uvs, tris = _build_primitive_geometry(spec, with_uvs=want_uvs)
+        raw_uvs = spec.get("uvs")
+        if raw_uvs is not None:
+            if len(raw_uvs) != len(verts):
+                raise MldError(f"part {name!r}: uvs count != vertices count")
+            uvs: list[tuple[float, float]] | None = [(float(u[0]), float(u[1])) for u in raw_uvs]
+        else:
+            uvs = prim_uvs
     else:
         raw_verts = spec.get("vertices")
         if not isinstance(raw_verts, list) or not raw_verts:
@@ -1398,7 +1760,16 @@ def _parse_json_part(
             cols = None
 
         raw_uvs = spec.get("uvs")
-        uvs = [(float(u[0]), float(u[1])) for u in raw_uvs] if raw_uvs is not None else None
+        if raw_uvs is not None:
+            if len(raw_uvs) != len(verts):
+                raise MldError(f"part {name!r}: uvs count != vertices count")
+            uvs = [(float(u[0]), float(u[1])) for u in raw_uvs]
+        elif mat.texture is not None:
+            tu, tv = _parse_uv_tile(spec.get("uv_tile"))
+            # Default world XZ planar projection if custom vertex part omitted uvs
+            uvs = [(v[0] * 0.05 * tu, v[2] * 0.05 * tv) for v in verts]
+        else:
+            uvs = None
 
     return MeshPart(
         name=name,
@@ -1419,10 +1790,10 @@ def _parse_json_part(
 
 def parse_mesh_json(data: Mapping[str, Any], *, base_dir: Path | None = None) -> MeshData:
     """Parse a declarative ``.mesh.json`` 3D geometry spec into :class:`MeshData`."""
-    _ = base_dir
     if not isinstance(data, Mapping):
         raise MldError("mesh JSON spec must be an object")
     mesh_name = str(data.get("name", "custom_mesh"))
+    textures = _compile_texture_map(data.get("textures"), base_dir=base_dir)
     materials: dict[str, MeshMaterial] = {}
     for m_name, m_spec in data.get("materials", {}).items():
         mat = _parse_material(m_spec)
@@ -1433,6 +1804,11 @@ def parse_mesh_json(data: Mapping[str, Any], *, base_dir: Path | None = None) ->
             unlit=mat.unlit,
             double_sided=mat.double_sided,
             translucent=mat.translucent,
+            texture=mat.texture,
+            wrap_u=mat.wrap_u,
+            wrap_v=mat.wrap_v,
+            filter_mode=mat.filter_mode,
+            uv_scale=mat.uv_scale,
         )
 
     raw_parts = data.get("parts")
@@ -1444,7 +1820,7 @@ def parse_mesh_json(data: Mapping[str, Any], *, base_dir: Path | None = None) ->
     parts = [
         _parse_json_part(p, f"{mesh_name}_part{idx}", materials) for idx, p in enumerate(raw_parts)
     ]
-    return MeshData(name=mesh_name, parts=parts)
+    return MeshData(name=mesh_name, parts=parts, textures=textures)
 
 
 def _parse_mtl(mtl_text: str) -> dict[str, MeshMaterial]:
@@ -1848,8 +2224,52 @@ def _encode_njcm_vlist(
     return bytes(buf)
 
 
-def _encode_njcm_plist(part: MeshPart) -> bytes:
-    """Encode untextured Ninja Chunk plist (0x13 material + 0x40 strips + 0x00FF)."""
+def _build_njtl_chunk(tex_names: Sequence[str]) -> bytes:
+    """Build a relocated-ready ``NJTL`` + ``POF0`` texture-name table chunk."""
+    count = len(tex_names)
+    entries_off = 8
+    str_cursor = entries_off + count * 12
+    str_offs: list[int] = []
+    str_blob = bytearray()
+    for tname in tex_names:
+        tb = tname.encode("ascii")
+        if not tb or len(tb) >= TEX_NAME_LEN:
+            raise MldError(f"NJTL texture name {tname!r} invalid length")
+        str_offs.append(str_cursor + len(str_blob))
+        str_blob.extend(tb + b"\x00")
+    while (str_cursor + len(str_blob)) % 4 != 0:
+        str_blob.append(0)
+
+    body = bytearray(struct.pack(">2I", entries_off, count))
+    pof0_sites = [0]
+    for k, so in enumerate(str_offs):
+        body.extend(struct.pack(">3I", so, 0, 0))
+        pof0_sites.append(entries_off + k * 12)
+    body.extend(str_blob)
+    pof0_payload = _encode_pof0(pof0_sites)
+    pof0_chunk = b"POF0" + struct.pack(">I", len(pof0_payload)) + pof0_payload
+    raw = b"NJTL" + struct.pack(">I", len(body)) + bytes(body) + pof0_chunk
+    pad = (-len(raw)) % 16
+    return raw + (b"\x00" * pad)
+
+
+def _encode_tiny_tid(mat: MeshMaterial, tid: int) -> tuple[int, int]:
+    """Encode ``NJ_CHUNK_TINY_TID`` (0x08) matching ``fn_8029D0F4`` wrap & TID bits."""
+    head = 0x0408
+    if mat.wrap_u == "clamp":
+        head |= 0x2000
+    elif mat.wrap_u == "mirror":
+        head |= 0x8000
+    if mat.wrap_v == "clamp":
+        head |= 0x1000
+    elif mat.wrap_v == "mirror":
+        head |= 0x4000
+    filt_flag = 0x4000 if mat.filter_mode == "bilinear" else 0x0000
+    return head, filt_flag | (tid & 0x1FFF)
+
+
+def _encode_njcm_plist(part: MeshPart, tex_index_map: Mapping[str, int] | None = None) -> bytes:
+    """Encode Ninja Chunk plist (0x13 mat + optional TINY_TID 0x08 + 0x40/0x41/0x42 + 0x00FF)."""
     buf = bytearray()
     mat = part.material
     blend = 0x25 if mat.translucent else 0x08  # (SRC_ALPHA,INV_SRC_ALPHA) vs (ONE,ZERO)
@@ -1858,6 +2278,18 @@ def _encode_njcm_plist(part: MeshPart) -> bytes:
     diff = (255, 255, 255, 255) if part.colors is not None else mat.diffuse
     amb = (255, 255, 255, 255) if part.colors is not None else mat.ambient
     buf.extend(struct.pack(">4B4B", *diff, *amb))
+
+    textured = mat.texture is not None
+    if textured:
+        if tex_index_map is None or mat.texture not in tex_index_map:
+            raise MldError(
+                f"part {part.name!r} references texture {mat.texture!r} not in NJTL list"
+            )
+        if part.uvs is None or len(part.uvs) != len(part.vertices):
+            raise MldError(f"textured part {part.name!r} is missing matching UVs")
+        tid = tex_index_map[mat.texture]
+        head, arg = _encode_tiny_tid(mat, tid)
+        buf.extend(struct.pack(">2H", head, arg))
 
     tris = list(part.triangles)
     if mat.double_sided:
@@ -1870,16 +2302,48 @@ def _encode_njcm_plist(part: MeshPart) -> bytes:
     if mat.translucent or (part.colors is not None and any(c[3] < 255 for c in part.colors)):
         fst |= 0x08
 
-    max_tris_per_chunk = 3500
-    pos = 0
-    while pos < len(tris):
-        batch = tris[pos : pos + max_tris_per_chunk]
-        # 1 u16 strip_count + 4 u16 per -3 tri = 1 + 4*N halfwords
-        len_hw = 1 + 4 * len(batch)
-        buf.extend(struct.pack(">3H", (fst << 8) | 0x40, len_hw, len(batch)))
-        for i0, i1, i2 in batch:
-            buf.extend(struct.pack(">h3H", -3, i0, i1, i2))
-        pos += len(batch)
+    if textured:
+        op = 0x42 if mat.uv_scale == 1024 else 0x41
+        uv_mult = float(mat.uv_scale)
+        uvs = part.uvs or []
+        max_tris_per_chunk = 3200
+        pos = 0
+        while pos < len(tris):
+            batch = tris[pos : pos + max_tris_per_chunk]
+            # 1 u16 strip_count + 10 halfwords per -3 UV tri (count + 3*(idx, u, v))
+            len_hw = 1 + 10 * len(batch)
+            buf.extend(struct.pack(">3H", (fst << 8) | op, len_hw, len(batch)))
+            for i0, i1, i2 in batch:
+                u0, v0 = uvs[i0]
+                u1, v1 = uvs[i1]
+                u2, v2 = uvs[i2]
+                buf.extend(
+                    struct.pack(
+                        ">hHhhHhhHhh",
+                        -3,
+                        i0,
+                        max(-32768, min(32767, int(round(u0 * uv_mult)))),
+                        max(-32768, min(32767, int(round(v0 * uv_mult)))),
+                        i1,
+                        max(-32768, min(32767, int(round(u1 * uv_mult)))),
+                        max(-32768, min(32767, int(round(v1 * uv_mult)))),
+                        i2,
+                        max(-32768, min(32767, int(round(u2 * uv_mult)))),
+                        max(-32768, min(32767, int(round(v2 * uv_mult)))),
+                    )
+                )
+            pos += len(batch)
+    else:
+        max_tris_per_chunk = 3500
+        pos = 0
+        while pos < len(tris):
+            batch = tris[pos : pos + max_tris_per_chunk]
+            # 1 u16 strip_count + 4 u16 per -3 tri = 1 + 4*N halfwords
+            len_hw = 1 + 4 * len(batch)
+            buf.extend(struct.pack(">3H", (fst << 8) | 0x40, len_hw, len(batch)))
+            for i0, i1, i2 in batch:
+                buf.extend(struct.pack(">h3H", -3, i0, i1, i2))
+            pos += len(batch)
 
     buf.extend(struct.pack(">H", 0x00FF))
     if len(buf) % 4 != 0:
@@ -1888,13 +2352,23 @@ def _encode_njcm_plist(part: MeshPart) -> bytes:
 
 
 def build_njcm_model(
-    mesh: MeshData | Mapping[str, Any] | str | Path, *, base_dir: Path | None = None
+    mesh: MeshData | Mapping[str, Any] | str | Path,
+    *,
+    base_dir: Path | None = None,
+    tex_names: Sequence[str] | None = None,
 ) -> bytes:
-    """Compile a textureless visual :class:`MeshData` into a 32-byte-aligned NJCM chunk."""
+    """Compile a visual :class:`MeshData` into a 32-byte-aligned NJTL+NJCM chunk."""
     m = load_mesh(mesh, base_dir=base_dir)
     visible_parts = [p for p in m.parts if p.visible]
     if not visible_parts:
         raise MldError(f"mesh {m.name!r} has no visible parts for NJCM")
+
+    used_tex = list(
+        dict.fromkeys(p.material.texture for p in visible_parts if p.material.texture is not None)
+    )
+    njtl_names = list(tex_names) if tex_names is not None else used_tex
+    tex_index_map = {name: i for i, name in enumerate(njtl_names)}
+    njtl_chunk = _build_njtl_chunk(njtl_names) if njtl_names else b""
 
     # Layout inside NJCM body (relative to body start after 'NJCM'+u32):
     #   root NJS_CNK_OBJECT (0x34) -> part[0..k-1] NJS_CNK_OBJECT chain (0x34 each)
@@ -1922,7 +2396,7 @@ def build_njcm_model(
             math.sqrt((v[0] - cx) ** 2 + (v[1] - cy) ** 2 + (v[2] - cz) ** 2) for v in verts
         )
         vlist = _encode_njcm_vlist(verts, norms, cols)
-        plist = _encode_njcm_plist(part)
+        plist = _encode_njcm_plist(part, tex_index_map if used_tex else None)
         v_off = data_cursor
         p_off = v_off + len(vlist)
         data_cursor = p_off + len(plist)
@@ -2003,10 +2477,12 @@ def build_njcm_model(
     pof0_chunk = b"POF0" + struct.pack(">I", len(pof0_payload)) + pof0_payload
     njcm_chunk = b"NJCM" + struct.pack(">I", len(body)) + bytes(body) + pof0_chunk
 
-    unpadded_total = 16 + len(njcm_chunk)
+    njtl_off = 0x10 if njtl_chunk else 0
+    njcm_off = 0x10 + len(njtl_chunk)
+    unpadded_total = njcm_off + len(njcm_chunk)
     total_size = _align_up(unpadded_total, ALIGN_BYTES)
-    wrapper = struct.pack(">4I", 0x10, total_size, 0, 0)
-    return wrapper + njcm_chunk + b"\x00" * (total_size - unpadded_total)
+    wrapper = struct.pack(">4I", njcm_off, total_size, njtl_off, 0)
+    return wrapper + njtl_chunk + njcm_chunk + b"\x00" * (total_size - unpadded_total)
 
 
 def _decode_pof0(payload: bytes) -> list[int]:
@@ -2035,9 +2511,58 @@ def _decode_pof0(payload: bytes) -> list[int]:
     return out
 
 
+def _parse_njtl_names_from_model_data(data: bytes, njtl_abs: int) -> list[str]:
+    if njtl_abs + 8 > len(data) or data[njtl_abs : njtl_abs + 4] != b"NJTL":
+        return []
+    njtl_body_sz = struct.unpack_from(">I", data, njtl_abs + 4)[0]
+    njtl_body = data[njtl_abs + 8 : njtl_abs + 8 + njtl_body_sz]
+    if len(njtl_body) < 8:
+        return []
+    entries_off, count = struct.unpack_from(">2I", njtl_body, 0)
+    names: list[str] = []
+    for k in range(count):
+        if entries_off + k * 12 + 4 > len(njtl_body):
+            break
+        str_off = struct.unpack_from(">I", njtl_body, entries_off + k * 12)[0]
+        if 0 <= str_off < len(njtl_body):
+            raw_nm = njtl_body[str_off:].split(b"\x00", 1)[0]
+            names.append(raw_nm.decode("ascii", errors="replace"))
+    return names
+
+
+def _parse_plist_summary(body: bytes, plist_off: int) -> tuple[list[int], list[int]]:
+    texture_ids: list[int] = []
+    strip_opcodes: list[int] = []
+    pos = plist_off
+    while pos + 2 <= len(body):
+        head = struct.unpack_from(">H", body, pos)[0]
+        op = head & 0xFF
+        if op == 0xFF:
+            break
+        if op == 0x00:
+            pos += 2
+            continue
+        if op <= 0x0F:
+            if pos + 4 > len(body):
+                break
+            arg = struct.unpack_from(">H", body, pos + 2)[0]
+            if op == 0x08:
+                texture_ids.append(arg & 0x1FFF)
+            pos += 4
+            continue
+        if pos + 4 > len(body):
+            break
+        len_hw = struct.unpack_from(">H", body, pos + 2)[0]
+        if op in (0x40, 0x41, 0x42):
+            strip_opcodes.append(op)
+        pos += 4 + len_hw * 2
+    return texture_ids, strip_opcodes
+
+
 def inspect_njcm(data: bytes, offset: int = 0) -> dict[str, Any]:
-    """Parse and summarize a wrapped ``NJCM`` chunk starting at ``offset``."""
-    hdr_off, total_sz, _u2, _u3 = struct.unpack_from(">4I", data, offset)
+    """Parse and summarize a wrapped ``NJCM`` (plus optional ``NJTL``) chunk at ``offset``."""
+    hdr_off, total_sz, njtl_rel, _u3 = struct.unpack_from(">4I", data, offset)
+    texlist = _parse_njtl_names_from_model_data(data, offset + njtl_rel) if njtl_rel else []
     njcm_off = offset + hdr_off
     magic = data[njcm_off : njcm_off + 4]
     if magic != b"NJCM":
@@ -2078,6 +2603,7 @@ def inspect_njcm(data: bytes, offset: int = 0) -> dict[str, Any]:
                 vtypes.append(vt & 0xFF)
                 vp += 4 + wcnt * 4
             total_verts += vcnt
+            tids, strip_ops = _parse_plist_summary(body, plist_off)
             model_info = {
                 "vlist_off": vlist_off,
                 "plist_off": plist_off,
@@ -2085,6 +2611,8 @@ def inspect_njcm(data: bytes, offset: int = 0) -> dict[str, Any]:
                 "radius": rad,
                 "vertex_count": vcnt,
                 "vertex_types": vtypes,
+                "texture_ids": tids,
+                "strip_opcodes": strip_ops,
             }
         nodes.append(
             {
@@ -2104,6 +2632,8 @@ def inspect_njcm(data: bytes, offset: int = 0) -> dict[str, Any]:
     return {
         "total_size": total_sz,
         "body_size": body_sz,
+        "njtl_off": njtl_rel,
+        "texlist": texlist,
         "node_count": len(nodes),
         "total_vertices": total_verts,
         "pof0_offsets": pof0_offsets,
@@ -2314,6 +2844,39 @@ def _append_model_chunk(model_buf: bytearray, chunk: bytes) -> int:
     return rel
 
 
+def _merge_compiled_textures(
+    tex_map: dict[str, bytes],
+    extra: Mapping[str, bytes],
+    *,
+    source_label: str,
+) -> None:
+    by_low = {k.lower(): k for k in tex_map}
+    for name, raw in extra.items():
+        low = name.lower()
+        if low in by_low:
+            prev_key = by_low[low]
+            if tex_map[prev_key] != raw:
+                raise MldConflictError(
+                    f"conflicting GVR texture {name!r} from {source_label} vs existing {prev_key!r}"
+                )
+            continue
+        tex_map[name] = raw
+        by_low[low] = name
+
+
+def _validate_mesh_textures_exist(mesh_data: MeshData, tex_names: set[str]) -> None:
+    for part in mesh_data.parts:
+        if (
+            part.visible
+            and part.material.texture is not None
+            and part.material.texture not in tex_names
+        ):
+            raise MldError(
+                f"mesh {mesh_data.name!r} part {part.name!r} references missing texture "
+                f"{part.material.texture!r}"
+            )
+
+
 def build_mld(spec: Mapping[str, Any], *, base_dir: Path | None = None) -> MldFile:
     """Compile a standalone ``NMLD`` container from scratch with zero base disc file."""
     if not isinstance(spec, Mapping):
@@ -2323,6 +2886,7 @@ def build_mld(spec: Mapping[str, Any], *, base_dir: Path | None = None) -> MldFi
     hv_cache: dict[tuple[float, float, float], int] = {}
     objects: list[MldObject] = []
     seen_non_zero_ids: set[int] = set()
+    tex_map: dict[str, bytes] = _compile_texture_map(spec.get("textures"), base_dir=base_dir)
 
     def register_id(obj_id: int) -> None:
         if obj_id != 0:
@@ -2335,8 +2899,25 @@ def build_mld(spec: Mapping[str, Any], *, base_dir: Path | None = None) -> MldFi
     ground_grnd_rel: int | None = None
     wall_indices: list[int] = []
 
+    raw_objects = list(spec.get("objects", []))
+    loaded_submeshes: dict[int, MeshData] = {}
+    mesh_data: MeshData | None = None
     if has_mesh:
         mesh_data = load_mesh(spec["mesh"], base_dir=base_dir)
+        _merge_compiled_textures(tex_map, mesh_data.textures, source_label="spec.mesh")
+    for obj_i, raw_obj in enumerate(raw_objects):
+        if "mesh" in raw_obj and raw_obj["mesh"] is not None:
+            sub = load_mesh(raw_obj["mesh"], base_dir=base_dir)
+            _merge_compiled_textures(tex_map, sub.textures, source_label=f"objects[{obj_i}].mesh")
+            loaded_submeshes[obj_i] = sub
+
+    known_tex_names = set(tex_map.keys())
+    if mesh_data is not None:
+        _validate_mesh_textures_exist(mesh_data, known_tex_names)
+    for sub in loaded_submeshes.values():
+        _validate_mesh_textures_exist(sub, known_tex_names)
+
+    if mesh_data is not None:
         has_col = any(p.collision != "none" for p in mesh_data.parts)
         has_vis = any(p.visible for p in mesh_data.parts)
 
@@ -2394,7 +2975,7 @@ def build_mld(spec: Mapping[str, Any], *, base_dir: Path | None = None) -> MldFi
                 )
             )
 
-    for raw_obj in spec.get("objects", []):
+    for obj_i, raw_obj in enumerate(raw_objects):
         if "id" not in raw_obj or "name" not in raw_obj:
             raise MldError("build_mld object entry requires 'id' and 'name'")
         obj_id = int(raw_obj["id"]) & 0xFFFF
@@ -2407,8 +2988,8 @@ def build_mld(spec: Mapping[str, Any], *, base_dir: Path | None = None) -> MldFi
         motions_list: list[int | None] = [
             None if v is None else int(v) for v in raw_obj.get("motions", [])
         ]
-        if "mesh" in raw_obj and raw_obj["mesh"] is not None:
-            sub_mesh = load_mesh(raw_obj["mesh"], base_dir=base_dir)
+        if obj_i in loaded_submeshes:
+            sub_mesh = loaded_submeshes[obj_i]
             if any(p.visible for p in sub_mesh.parts):
                 models_list.append(_append_model_chunk(model_buf, build_njcm_model(sub_mesh)))
             if any(p.collision != "none" for p in sub_mesh.parts):
@@ -2449,8 +3030,8 @@ def build_mld(spec: Mapping[str, Any], *, base_dir: Path | None = None) -> MldFi
     if not objects:
         raise MldError("build_mld spec produced zero objects")
 
-    empty_tex_data = struct.pack(">I", 0) + b"\x00" * (ALIGN_BYTES - 4)
-    out = MldFile(objects=objects, model_data=bytes(model_buf), tex_data=empty_tex_data)
+    tex_data = build_tex_data(list(tex_map.items()))
+    out = MldFile(objects=objects, model_data=bytes(model_buf), tex_data=tex_data)
     return loads(dumps(out))
 
 
@@ -2585,6 +3166,31 @@ def _vec3(val: Any, field_name: str) -> tuple[float, float, float]:
     return (float(val[0]), float(val[1]), float(val[2]))
 
 
+def _compile_gvr_spec(val: Any, *, base_dir: Path | None) -> bytes:
+    if isinstance(val, (bytes, bytearray)):
+        raw = bytes(val)
+        try:
+            gvr.parse_gvr_header(raw)
+        except gvr.GvrError as exc:
+            raise MldError(f"invalid GVR bytes: {exc}") from exc
+        return raw
+    if isinstance(val, (str, Path)):
+        path = _resolve_mesh_path(val, base_dir=base_dir)
+        try:
+            doc = json.loads(path.read_text(encoding="utf-8"))
+            return gvr.build_from_spec(doc, base_dir=path.parent)
+        except (json.JSONDecodeError, gvr.GvrError) as exc:
+            raise MldError(f"invalid GVR recipe {path}: {exc}") from exc
+    if isinstance(val, Mapping):
+        try:
+            return gvr.build_from_spec(val, base_dir=base_dir)
+        except gvr.GvrError as exc:
+            raise MldError(f"invalid inline GVR recipe: {exc}") from exc
+    raise MldError(
+        f"expected .gvr.json path, recipe object, or GVR bytes, got {type(val).__name__}"
+    )
+
+
 def apply_deltas(
     mld: MldFile,
     deltas: Sequence[Mapping[str, Any]],
@@ -2601,6 +3207,38 @@ def apply_deltas(
     """
     model_buf = bytearray(mld.model_data)
     hv_cache: dict[tuple[float, float, float], int] = {}
+    tex_entries: list[tuple[str, bytes]] = parse_tex_directory(mld.tex_data)
+    tex_dirty = False
+    tex_edited_by_delta: dict[str, int] = {}
+
+    def merge_delta_textures(
+        extra_map: Mapping[str, bytes], *, allow_overwrite: bool, d_idx: int
+    ) -> None:
+        nonlocal tex_dirty
+        by_low = {nm.lower(): idx for idx, (nm, _) in enumerate(tex_entries)}
+        for nm, blob in extra_map.items():
+            low = nm.lower()
+            if low in by_low:
+                idx = by_low[low]
+                if tex_entries[idx][1] == blob:
+                    continue
+                if not allow_overwrite:
+                    raise MldConflictError(
+                        f"delta[{d_idx}] defines texture {nm!r} already in MLD with different bytes"
+                    )
+                prev_d = tex_edited_by_delta.get(low)
+                if prev_d is not None and prev_d != d_idx:
+                    raise MldConflictError(
+                        f"delta[{d_idx}] and delta[{prev_d}] both overwrite texture {nm!r}"
+                    )
+                tex_entries[idx] = (tex_entries[idx][0], blob)
+                tex_edited_by_delta[low] = d_idx
+                tex_dirty = True
+            else:
+                tex_entries.append((nm, blob))
+                by_low[low] = len(tex_entries) - 1
+                tex_edited_by_delta[low] = d_idx
+                tex_dirty = True
 
     # Track objects with stable synthetic UIDs so base-index matches remain stable
     # while still detecting cross-delta conflicts on the exact same base entry.
@@ -2629,8 +3267,57 @@ def apply_deltas(
         ops = _normalize_operations(delta)
         for op in ops:
             kind = op.get("op")
-            if kind not in ("add", "modify", "remove", "clear_triggers", "inject_mesh"):
+            if kind not in (
+                "add",
+                "modify",
+                "remove",
+                "clear_triggers",
+                "inject_mesh",
+                "replace_texture",
+            ):
                 raise MldError(f"unsupported delta operation {kind!r}")
+
+            if kind == "replace_texture":
+                if not tex_entries:
+                    raise MldError("replace_texture target MLD contains no embedded textures")
+                hit_idx: int | None = None
+                if "index" in op:
+                    t_idx = int(op["index"])
+                    if not (0 <= t_idx < len(tex_entries)):
+                        raise MldError(
+                            f"replace_texture index {t_idx} out of range 0..{len(tex_entries) - 1}"
+                        )
+                    hit_idx = t_idx
+                else:
+                    t_name = op.get("name", op.get("texture"))
+                    if not t_name:
+                        raise MldError("replace_texture requires 'name', 'texture', or 'index'")
+                    want_low = str(t_name).lower()
+                    for k_i, (nm, _) in enumerate(tex_entries):
+                        if nm.lower() == want_low:
+                            hit_idx = k_i
+                            break
+                    if hit_idx is None:
+                        if op.get("allow_missing", False):
+                            continue
+                        raise MldError(f"replace_texture could not find texture {t_name!r}")
+
+                orig_name = tex_entries[hit_idx][0]
+                canon_low = orig_name.lower()
+                prev_d = tex_edited_by_delta.get(canon_low)
+                if prev_d is not None and prev_d != d_idx:
+                    raise MldConflictError(
+                        f"delta[{d_idx}] and delta[{prev_d}] both edit texture {orig_name!r}"
+                    )
+                src_val = op.get("gvr", op.get("spec", op.get("src")))
+                if src_val is None:
+                    raise MldError("replace_texture requires 'gvr', 'spec', or 'src'")
+                new_blob = _compile_gvr_spec(src_val, base_dir=d_base)
+                tex_entries[hit_idx] = (orig_name, new_blob)
+                tex_edited_by_delta[canon_low] = d_idx
+                tex_dirty = True
+                any_changed = True
+                continue
 
             if kind == "clear_triggers":
                 sel: dict[str, Any] = {
@@ -2857,6 +3544,24 @@ def apply_deltas(
                 if not has_vis and not has_col:
                     raise MldError("inject_mesh mesh has neither visible parts nor collision parts")
 
+                extra_tex: dict[str, bytes] = dict(mesh_data.textures)
+                raw_op_tex = op.get("textures")
+                obj_tex_refs: list[MldTextureRef] = []
+                if isinstance(raw_op_tex, Mapping):
+                    compiled_op_tex = _compile_texture_map(raw_op_tex, base_dir=d_base)
+                    _merge_compiled_textures(
+                        extra_tex, compiled_op_tex, source_label="inject_mesh.textures"
+                    )
+                elif isinstance(raw_op_tex, list):
+                    obj_tex_refs = [MldTextureRef.from_dict(t) for t in raw_op_tex]
+                if extra_tex:
+                    merge_delta_textures(
+                        extra_tex,
+                        allow_overwrite=bool(op.get("overwrite_textures", False)),
+                        d_idx=d_idx,
+                    )
+                _validate_mesh_textures_exist(mesh_data, {nm for nm, _ in tex_entries})
+
                 njcm_rel: int | None = None
                 if has_vis:
                     njcm_rel = _append_model_chunk(model_buf, build_njcm_model(mesh_data))
@@ -2902,7 +3607,7 @@ def apply_deltas(
                         texlists=[
                             None if v is None else int(v) for v in op.get("texlists", [None])
                         ],
-                        textures=[MldTextureRef.from_dict(t) for t in op.get("textures", [])],
+                        textures=obj_tex_refs,
                     )
                     records.append((next_uid, vis_obj))
                     if new_id != 0:
@@ -3023,11 +3728,15 @@ def apply_deltas(
             final_objects.append(obj)
 
     # Recompute header offsets so caller gets an immediately consistent MldFile.
+    validate_entries = all(b[:4] in (b"GCIX", b"GBIX", b"GVRT") for _, b in tex_entries)
+    out_tex_data = (
+        build_tex_data(tex_entries, validate_gvr=validate_entries) if tex_dirty else mld.tex_data
+    )
     out_mld = MldFile(
         objects=final_objects,
         model_data=bytes(model_buf),
-        tex_data=mld.tex_data,
-        meta_padding=mld.meta_padding if not any_changed else None,
+        tex_data=out_tex_data,
+        meta_padding=mld.meta_padding if (not any_changed and not tex_dirty) else None,
     )
     raw = dumps(out_mld)
     return loads(raw)
@@ -3040,10 +3749,44 @@ def patch_bytes(
     base_dir: Path | None = None,
     delta_base_dirs: Sequence[Path | None] | None = None,
 ) -> bytes:
-    """Parse ``base_data``, apply ``deltas``, and return uncompressed ``NMLD`` bytes."""
-    base = loads(base_data)
-    patched = apply_deltas(base, deltas, base_dir=base_dir, delta_base_dirs=delta_base_dirs)
-    return dumps(patched)
+    """Parse ``base_data``, apply ``deltas``, and return patched MLD bytes."""
+    raw = aklz.maybe_decompress(base_data)
+    if len(raw) >= HEADER_SIZE and raw[0x14:0x18] == MAGIC:
+        base = loads(raw)
+        patched = apply_deltas(base, deltas, base_dir=base_dir, delta_base_dirs=delta_base_dirs)
+        return dumps(patched)
+
+    # Allow texture-only delta patching on non-NMLD (e.g. battle/bchara) containers.
+    all_ops: list[tuple[int, Path | None, Mapping[str, Any]]] = []
+    for d_idx, delta in enumerate(deltas):
+        d_base = delta_base_dirs[d_idx] if delta_base_dirs is not None else base_dir
+        for op in _normalize_operations(delta):
+            if op.get("op") != "replace_texture":
+                raise MldError(
+                    f"non-NMLD base only supports 'replace_texture' operations, got {op.get('op')!r}"
+                )
+            all_ops.append((d_idx, d_base, op))
+
+    cur = raw
+    edited_idx_by_delta: dict[int, int] = {}
+    for d_idx, d_base, op in all_ops:
+        if "index" not in op:
+            raise MldError("non-NMLD replace_texture requires integer 'index'")
+        t_idx = int(op["index"])
+        prev_d = edited_idx_by_delta.get(t_idx)
+        if prev_d is not None and prev_d != d_idx:
+            raise MldConflictError(
+                f"delta[{d_idx}] and delta[{prev_d}] both replace non-NMLD GVR index {t_idx}"
+            )
+        src_val = op.get("gvr", op.get("spec", op.get("src")))
+        if src_val is None:
+            raise MldError("replace_texture requires 'gvr', 'spec', or 'src'")
+        new_blob = _compile_gvr_spec(src_val, base_dir=d_base)
+        out_raw = replace_texture(cur, t_idx, new_blob)
+        assert isinstance(out_raw, bytes)
+        cur = out_raw
+        edited_idx_by_delta[t_idx] = d_idx
+    return cur
 
 
 # ---------------------------------------------------------------------------
@@ -3072,7 +3815,7 @@ def _cmd_dump(args: argparse.Namespace) -> int:
 
 
 def _cmd_patch(args: argparse.Namespace) -> int:
-    mld = load(args.base, data_root=args.data)
+    raw = _resolve_input_bytes(args.base, data_root=args.data)
     delta_paths = [Path(p) for p in args.deltas]
     deltas = [json.loads(p.read_text(encoding="utf-8")) for p in delta_paths]
     base_dirs = (
@@ -3080,8 +3823,7 @@ def _cmd_patch(args: argparse.Namespace) -> int:
         if args.base_dir is not None
         else [p.parent for p in delta_paths]
     )
-    patched = apply_deltas(mld, deltas, delta_base_dirs=base_dirs)
-    out_bytes = dumps(patched)
+    out_bytes = patch_bytes(raw, deltas, delta_base_dirs=base_dirs)
     args.out.parent.mkdir(parents=True, exist_ok=True)
     args.out.write_bytes(out_bytes)
     return 0

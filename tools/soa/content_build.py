@@ -406,7 +406,7 @@ def _expand_manifest_tasks(
                 src_path = resolve_mod_source(mod_info.folder, str(entry["src"]))
             elif "spec" in entry and isinstance(entry["spec"], Mapping):
                 inline_spec = entry["spec"]
-            elif any(k in entry for k in ("mesh", "objects", "ground")):
+            elif any(k in entry for k in ("mesh", "objects", "ground", "textures")):
                 inline_spec = {k: v for k, v in entry.items() if k not in ("op", "type", "dst")}
             else:
                 raise ContentBuildError(

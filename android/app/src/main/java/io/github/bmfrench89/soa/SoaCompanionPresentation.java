@@ -29,9 +29,9 @@ import java.util.Locale;
  */
 public final class SoaCompanionPresentation extends Presentation {
 
-    private static final int SNAP_BYTES = 1192;
+    private static final int SNAP_BYTES = 1472;
     private static final int SNAP_MAGIC = 0x534F4143;
-    private static final int SNAP_ABI = 2;
+    private static final int SNAP_ABI = 3;
     private static final int MAX_MOD_CLAIMS = 12;
 
     private static final int CMD_TURBO_TOGGLE = 1;
@@ -178,6 +178,50 @@ public final class SoaCompanionPresentation extends Presentation {
         private int mShipSpMax;
         private int mShipSpRegen;
         private boolean mShipValid;
+
+        // L12i-3: Ship Battle 4x4 Tactical Grid, Crew Commands & 5-Slot Cannon Arsenal
+        private int mShipSpRem;
+        private int mShipSpecialId;
+        private int mShipActivePhase = -1;
+        private int mShipPhaseCount;
+        private int mShipWheelState = -1;
+        private int mShipWheelSlot = -1;
+        private int mShipSpecialSwitch;
+        private int mShipTorpedoTurns = -1;
+        private int mShipCritSwitch;
+
+        private final int[] mPhaseDanger = new int[4];
+        private final int[] mPhaseCritFlags = new int[4];
+        private final int[] mPhaseFirstStrike = new int[4];
+        private final int[] mPhaseOutcome = new int[4];
+        private final int[] mPhasePCmd = new int[4];
+        private final int[] mPhasePSubMode = new int[4];
+        private final int[] mPhaseECmd = new int[4];
+        private final int[] mPhaseESubMode = new int[4];
+        private final int[] mPhasePSubId = new int[4];
+        private final int[] mPhaseESubId = new int[4];
+        private final int[] mPhasePSpDelta = new int[4];
+        private final int[] mPhaseESpDelta = new int[4];
+        private final int[] mPhasePDmg = new int[4];
+        private final int[] mPhaseEDmg = new int[4];
+
+        private final int[] mShipCrewId = new int[4];
+        private final int[] mShipCrewLv = new int[4];
+        private final int[] mShipCrewMp = new int[4];
+        private final int[] mShipCrewMpMax = new int[4];
+        private final int[] mShipCrewCmd = new int[4];
+        private final int[] mShipCrewSlot = new int[4];
+        private final int[] mShipCrewParam = new int[4];
+        private final int[] mShipCrewCharge = new int[4];
+
+        private final int[] mShipWepId = new int[5];
+        private final int[] mShipWepAtk = new int[5];
+        private final int[] mShipWepHit = new int[5];
+        private final int[] mShipWepSub = new int[5];
+        private final int[] mShipWepElem = new int[5];
+        private final int[] mShipWepSp = new int[5];
+        private final int[] mShipWepReady = new int[5];
+        private final String[] mShipWepNames = new String[5];
 
         // L12i-2: Dungeon kmap, Per-Room Chests, Crew, Bounties & Mod Quests
         private int mKmapFlagBase;
@@ -365,6 +409,59 @@ public final class SoaCompanionPresentation extends Presentation {
                     mClaimNames[i] = readAscii(base + 16, 24);
                 }
             }
+
+            // L12i-3: Ship Battle 4x4 Tactical Grid, Crew Commands & Cannon Loadout (+1192..+1471)
+            for (int i = 0; i < 4; i++) {
+                int base = 1192 + i * 24;
+                mPhaseDanger[i] = mBuf.get(base) & 0xFF;
+                mPhaseCritFlags[i] = mBuf.get(base + 1) & 0xFF;
+                mPhaseFirstStrike[i] = mBuf.get(base + 2);
+                mPhaseOutcome[i] = mBuf.get(base + 3);
+                mPhasePCmd[i] = mBuf.get(base + 4);
+                mPhasePSubMode[i] = mBuf.get(base + 5);
+                mPhaseECmd[i] = mBuf.get(base + 6);
+                mPhaseESubMode[i] = mBuf.get(base + 7);
+                mPhasePSubId[i] = mBuf.getShort(base + 8);
+                mPhaseESubId[i] = mBuf.getShort(base + 10);
+                mPhasePSpDelta[i] = mBuf.getShort(base + 12);
+                mPhaseESpDelta[i] = mBuf.getShort(base + 14);
+                mPhasePDmg[i] = mBuf.getInt(base + 16);
+                mPhaseEDmg[i] = mBuf.getInt(base + 20);
+            }
+            for (int i = 0; i < 4; i++) {
+                int base = 1288 + i * 8;
+                mShipCrewId[i] = mBuf.get(base);
+                mShipCrewLv[i] = mBuf.get(base + 1) & 0xFF;
+                mShipCrewMp[i] = mBuf.get(base + 2) & 0xFF;
+                mShipCrewMpMax[i] = mBuf.get(base + 3) & 0xFF;
+                mShipCrewCmd[i] = mBuf.get(base + 4);
+                mShipCrewSlot[i] = mBuf.get(base + 5);
+                mShipCrewParam[i] = mBuf.get(base + 6);
+                mShipCrewCharge[i] = mBuf.get(base + 7);
+            }
+            for (int i = 0; i < 5; i++) {
+                int base = 1320 + i * 28;
+                int wid = mBuf.getShort(base);
+                mShipWepAtk[i] = mBuf.getShort(base + 2);
+                mShipWepHit[i] = mBuf.getShort(base + 4);
+                mShipWepSub[i] = mBuf.get(base + 6);
+                mShipWepElem[i] = mBuf.get(base + 7);
+                mShipWepSp[i] = mBuf.get(base + 8) & 0xFF;
+                mShipWepReady[i] = mBuf.get(base + 9) & 0xFF;
+                if (mShipWepId[i] != wid || mShipWepNames[i] == null) {
+                    mShipWepId[i] = wid;
+                    mShipWepNames[i] = wid > 0 ? readAscii(base + 10, 18) : "";
+                }
+            }
+            mShipSpRem = mBuf.getShort(1460);
+            mShipSpecialId = mBuf.getShort(1462);
+            mShipActivePhase = mBuf.get(1464);
+            mShipPhaseCount = mBuf.get(1465) & 0xFF;
+            mShipWheelState = mBuf.get(1466);
+            mShipWheelSlot = mBuf.get(1467);
+            mShipSpecialSwitch = mBuf.get(1468) & 0xFF;
+            mShipTorpedoTurns = mBuf.get(1469);
+            mShipCritSwitch = mBuf.get(1470) & 0xFF;
         }
 
         private String readAscii(int offset, int maxLen) {
@@ -823,26 +920,402 @@ public final class SoaCompanionPresentation extends Presentation {
             }
         }
 
+        private static String shipActionName(int type, int subMode) {
+            if (type == 4) {
+                if (subMode == 3) {
+                    return "SPECIAL";
+                }
+                if (subMode == 2) {
+                    return "TORPEDO";
+                }
+                if (subMode == 1) {
+                    return "SEC CAN";
+                }
+                return "CANNON";
+            }
+            if (type == 5) {
+                return "MAGIC";
+            }
+            if (type == 3) {
+                return "GUARD";
+            }
+            if (type == 1) {
+                return "ITEM";
+            }
+            if (type == 2) {
+                return "CREW";
+            }
+            if (type == 6) {
+                return "WAIT/RUN";
+            }
+            if (type == 7) {
+                return "ARM";
+            }
+            if (type == 8) {
+                return "CRIT!";
+            }
+            return "---";
+        }
+
+        private static String shipSubTag(int sub) {
+            if (sub == 0) {
+                return "MAIN";
+            }
+            if (sub == 1) {
+                return "SEC";
+            }
+            if (sub == 2) {
+                return "TORP";
+            }
+            if (sub == 3) {
+                return "SPEC";
+            }
+            return "EMPTY";
+        }
+
         private void drawShipPanel(Canvas c, float l, float t, float r, float b) {
-            drawCard(c, l, t, r, b);
+            float gap = 10f;
+            float totalH = b - t;
+            float topH = totalH * 0.175f;
+            float midH = totalH * 0.565f;
+            float midT = t + topH + gap;
+            float midB = midT + midH;
+            float botT = midB + gap;
+
+            // 1. Dual Hull Integrity & Ship SP Comparison Header
+            drawCard(c, l, t, r, t + topH);
+            float innerW = r - l - 32f;
+            float hullW = innerW * 0.35f;
+            float spL = l + 16f + hullW + 14f;
+            float spR = r - 16f - hullW - 14f;
+
             mText.setFakeBoldText(true);
-            mText.setTextSize(24f);
-            mText.setColor(BRASS);
-            c.drawText("SHIP BATTLE TELEMETRY", l + 24f, t + 40f, mText);
+            mText.setTextSize(17f);
+            mText.setColor(HP_GREEN);
+            c.drawText(String.format(Locale.US, "ALLY HULL  %,d / %,d", mShipHp, mShipMaxHp), l + 16f, t + 28f, mText);
+            drawBar(c, l + 16f, t + 38f, l + 16f + hullW, t + 66f, mShipHp, Math.max(1, mShipMaxHp), HP_GREEN, "");
+
+            mText.setTextAlign(Paint.Align.CENTER);
+            mText.setColor(SP_GOLD);
+            c.drawText(String.format(Locale.US, "SHIP SP %d/%d (+%d/t) • REM %d",
+                    mShipSp, mShipSpMax, mShipSpRegen, mShipSpRem), (spL + spR) * 0.5f, t + 28f, mText);
+            drawBar(c, spL, t + 38f, spR, t + 66f, mShipSp, Math.max(1, mShipSpMax), SP_GOLD, "");
+
+            mText.setTextAlign(Paint.Align.RIGHT);
+            mText.setColor(ENEMY_RED);
+            c.drawText(String.format(Locale.US, "ENEMY HULL  %,d / %,d", mEnemyShipHp, mEnemyShipMaxHp), r - 16f, t + 28f, mText);
+            drawBar(c, r - 16f - hullW, t + 38f, r - 16f, t + 66f, mEnemyShipHp, Math.max(1, mEnemyShipMaxHp), ENEMY_RED, "");
+            mText.setTextAlign(Paint.Align.LEFT);
             mText.setFakeBoldText(false);
 
-            float bw = r - l - 48f;
-            mText.setTextSize(22f);
-            mText.setColor(TEXT_MAIN);
-            c.drawText(String.format(Locale.US, "PLAYER SHIP HULL: %,d / %,d", mShipHp, mShipMaxHp), l + 24f, t + 100f, mText);
-            drawBar(c, l + 24f, t + 114f, l + 24f + bw, t + 154f, mShipHp, Math.max(1, mShipMaxHp), HP_GREEN, "");
+            // Sub-status strip inside header card
+            float pillY = t + 76f;
+            mText.setTextSize(14f);
+            mText.setColor(TEXT_MUTED);
+            String phaseStr = mShipActivePhase >= 0
+                    ? String.format(Locale.US, "ACTIVE TURN: T%d / %d", mShipActivePhase + 1, Math.max(1, mShipPhaseCount))
+                    : String.format(Locale.US, "PLANNING PHASE  •  %d TURNS", Math.max(4, mShipPhaseCount));
+            c.drawText(phaseStr, l + 16f, pillY + 18f, mText);
 
-            c.drawText(String.format(Locale.US, "ENEMY SHIP HULL: %,d / %,d", mEnemyShipHp, mEnemyShipMaxHp), l + 24f, t + 210f, mText);
-            drawBar(c, l + 24f, t + 224f, l + 24f + bw, t + 264f, mEnemyShipHp, Math.max(1, mEnemyShipMaxHp), ENEMY_RED, "");
+            if (mShipTorpedoTurns > 0) {
+                mTmpRect.set(spL + 20f, pillY, spR - 20f, pillY + 26f);
+                mPaint.setStyle(Paint.Style.FILL);
+                mPaint.setColor(0xFF7F1D1D);
+                c.drawRoundRect(mTmpRect, 8f, 8f, mPaint);
+                mPaint.setStyle(Paint.Style.STROKE);
+                mPaint.setStrokeWidth(1.5f);
+                mPaint.setColor(0xFFEF4444);
+                c.drawRoundRect(mTmpRect, 8f, 8f, mPaint);
+                mText.setTextAlign(Paint.Align.CENTER);
+                mText.setFakeBoldText(true);
+                mText.setColor(0xFFFCA5A5);
+                c.drawText(String.format(Locale.US, "TORPEDO IMPACT IN %d TURN%s",
+                        mShipTorpedoTurns, mShipTorpedoTurns == 1 ? "" : "S"), mTmpRect.centerX(), pillY + 18f, mText);
+                mText.setTextAlign(Paint.Align.LEFT);
+                mText.setFakeBoldText(false);
+            }
 
-            c.drawText(String.format(Locale.US, "SHIP SPIRIT: %d / %d  (+%d / turn)", mShipSp, mShipSpMax, mShipSpRegen),
-                    l + 24f, t + 320f, mText);
-            drawBar(c, l + 24f, t + 334f, l + 24f + bw, t + 370f, mShipSp, Math.max(1, mShipSpMax), SP_GOLD, "");
+            // 2. 4-Turn / 4-Crew Tactical Forecast Matrix
+            drawCard(c, l, midT, r, midB);
+            mText.setFakeBoldText(true);
+            mText.setTextSize(18f);
+            mText.setColor(BRASS);
+            c.drawText("4×4 TACTICAL FORECAST MATRIX", l + 16f, midT + 26f, mText);
+            mText.setTextAlign(Paint.Align.RIGHT);
+            mText.setTextSize(14f);
+            mText.setColor(TEXT_MUTED);
+            c.drawText("GREEN = SAFE   •   AMBER = CAUTION   •   RED = DANGER   •   C! = CRIT WINDOW",
+                    r - 16f, midT + 25f, mText);
+            mText.setTextAlign(Paint.Align.LEFT);
+            mText.setFakeBoldText(false);
+
+            float matTop = midT + 36f;
+            float matBot = midB - 12f;
+            float crewColW = (r - l - 32f) * 0.27f;
+            float turnsL = l + 16f + crewColW + 10f;
+            float turnW = (r - 16f - turnsL - 3f * 8f) / 4f;
+
+            // Left Column: 4 Crew Command Slots
+            float crewRowH = (matBot - matTop - 3f * 6f) / 4f;
+            for (int row = 0; row < 4; row++) {
+                float rt = matTop + row * (crewRowH + 6f);
+                float rb = rt + crewRowH;
+                boolean cur = (mShipWheelSlot == row && mShipWheelState >= 0 && mShipWheelState < 16);
+                mTmpRect.set(l + 16f, rt, l + 16f + crewColW, rb);
+                mPaint.setStyle(Paint.Style.FILL);
+                mPaint.setColor(CARD_ALT);
+                c.drawRoundRect(mTmpRect, 9f, 9f, mPaint);
+                mPaint.setStyle(Paint.Style.STROKE);
+                mPaint.setStrokeWidth(cur ? 2.5f : 1f);
+                mPaint.setColor(cur ? SP_GOLD : BRASS_DIM);
+                c.drawRoundRect(mTmpRect, 9f, 9f, mPaint);
+
+                int cid = mShipCrewId[row];
+                String cname = (cid >= 0 && cid < 6) ? CHAR_NAMES[cid] : String.format(Locale.US, "Crew %d", row + 1);
+                mText.setFakeBoldText(true);
+                mText.setTextSize(15f);
+                mText.setColor(cid >= 0 ? TEXT_MAIN : TEXT_MUTED);
+                c.drawText(String.format(Locale.US, "%s  Lv%d", cname, mShipCrewLv[row]), l + 24f, rt + 22f, mText);
+
+                int cType = mShipCrewCmd[row];
+                int cSlot = mShipCrewSlot[row];
+                String cmdTxt = shipActionName(cType, (cType == 4 && cSlot >= 0 && cSlot < 5) ? mShipWepSub[cSlot] : -1);
+                mText.setTextAlign(Paint.Align.RIGHT);
+                mText.setColor(cType >= 0 ? SP_GOLD : TEXT_MUTED);
+                c.drawText(cType == 4 && cSlot >= 0 && cSlot < 5 ? String.format(Locale.US, "%s #%d", cmdTxt, cSlot + 1) : cmdTxt,
+                        l + 16f + crewColW - 8f, rt + 22f, mText);
+                mText.setTextAlign(Paint.Align.LEFT);
+                mText.setFakeBoldText(false);
+
+                drawBar(c, l + 24f, rt + 32f, l + 16f + crewColW - 10f, rb - 10f,
+                        mShipCrewMp[row], Math.max(1, mShipCrewMpMax[row]), MP_BLUE,
+                        String.format(Locale.US, "MP %d/%d", mShipCrewMp[row], mShipCrewMpMax[row]));
+            }
+
+            // Right 4 Columns: 4 Turn Forecast Columns (T1..T4)
+            for (int col = 0; col < 4; col++) {
+                float cl = turnsL + col * (turnW + 8f);
+                float cr = cl + turnW;
+                int danger = mPhaseDanger[col];
+                int crit = mPhaseCritFlags[col];
+                boolean isActive = (mShipActivePhase == col);
+
+                int fillColor = 0xFF0B2E23;   // Emerald Safe
+                int borderColor = 0xFF2EC476;
+                String dangerLabel = "SAFE";
+                int labelColor = 0xFF6EE7B7;
+                if (danger == 1) {
+                    fillColor = 0xFF3A2506;   // Amber Caution
+                    borderColor = 0xFFF59E0B;
+                    dangerLabel = "CAUTION";
+                    labelColor = 0xFFFCD34D;
+                } else if (danger >= 2) {
+                    fillColor = 0xFF3F0D12;   // Crimson Danger
+                    borderColor = 0xFFEF4444;
+                    dangerLabel = "DANGER";
+                    labelColor = 0xFFFCA5A5;
+                }
+
+                mTmpRect.set(cl, matTop, cr, matBot);
+                mPaint.setStyle(Paint.Style.FILL);
+                mPaint.setColor(fillColor);
+                c.drawRoundRect(mTmpRect, 11f, 11f, mPaint);
+                mPaint.setStyle(Paint.Style.STROKE);
+                mPaint.setStrokeWidth(isActive ? 3.5f : 1.5f);
+                mPaint.setColor(isActive ? SP_GOLD : borderColor);
+                c.drawRoundRect(mTmpRect, 11f, 11f, mPaint);
+
+                // Column Top Header: T1..T4 + Danger tag + First-strike
+                mText.setFakeBoldText(true);
+                mText.setTextSize(17f);
+                mText.setColor(isActive ? SP_GOLD : TEXT_MAIN);
+                c.drawText(String.format(Locale.US, "T%d  %s", col + 1, dangerLabel), cl + 10f, matTop + 25f, mText);
+
+                int fs = mPhaseFirstStrike[col];
+                mText.setTextAlign(Paint.Align.RIGHT);
+                mText.setTextSize(13f);
+                mText.setColor(fs == 1 ? 0xFF93C5FD : (fs == 0 ? 0xFFFCA5A5 : TEXT_MUTED));
+                c.drawText(fs == 1 ? "1ST: ALLY" : (fs == 0 ? "1ST: ENE" : "1ST: --"), cr - 10f, matTop + 24f, mText);
+                mText.setTextAlign(Paint.Align.LEFT);
+
+                // Badges Row: Gold C! / Enemy C! / Torpedo Telegraph
+                float bx = cl + 10f;
+                float by = matTop + 36f;
+                if ((crit & 1) != 0) {
+                    mTmpRect.set(bx, by, bx + 44f, by + 26f);
+                    mPaint.setStyle(Paint.Style.FILL);
+                    mPaint.setColor(SP_GOLD);
+                    c.drawRoundRect(mTmpRect, 6f, 6f, mPaint);
+                    mText.setTextAlign(Paint.Align.CENTER);
+                    mText.setTextSize(15f);
+                    mText.setColor(0xFF0A1222);
+                    c.drawText("C!", mTmpRect.centerX(), by + 19f, mText);
+                    bx += 50f;
+                }
+                if ((crit & 2) != 0) {
+                    mTmpRect.set(bx, by, bx + 54f, by + 26f);
+                    mPaint.setStyle(Paint.Style.FILL);
+                    mPaint.setColor(0xFF991B1B);
+                    c.drawRoundRect(mTmpRect, 6f, 6f, mPaint);
+                    mText.setTextAlign(Paint.Align.CENTER);
+                    mText.setTextSize(13f);
+                    mText.setColor(SP_GOLD);
+                    c.drawText("E-C!", mTmpRect.centerX(), by + 18f, mText);
+                    bx += 60f;
+                }
+                if ((crit & 4) != 0) {
+                    mTmpRect.set(bx, by, bx + 62f, by + 26f);
+                    mPaint.setStyle(Paint.Style.FILL);
+                    mPaint.setColor(0xFFDC2626);
+                    c.drawRoundRect(mTmpRect, 6f, 6f, mPaint);
+                    mText.setTextAlign(Paint.Align.CENTER);
+                    mText.setTextSize(13f);
+                    mText.setColor(TEXT_MAIN);
+                    c.drawText("TORP!", mTmpRect.centerX(), by + 18f, mText);
+                }
+                mText.setTextAlign(Paint.Align.LEFT);
+                mText.setFakeBoldText(false);
+
+                // Player Action Box
+                int pCmd = mPhasePCmd[col] >= 0 ? mPhasePCmd[col] : mShipCrewCmd[col];
+                int pSub = mPhasePCmd[col] >= 0 ? mPhasePSubMode[col]
+                        : ((mShipCrewSlot[col] >= 0 && mShipCrewSlot[col] < 5) ? mShipWepSub[mShipCrewSlot[col]] : -1);
+                mText.setTextSize(13f);
+                mText.setColor(0xFF93C5FD);
+                c.drawText("ALLY ACTION", cl + 10f, matTop + 88f, mText);
+                mText.setFakeBoldText(true);
+                mText.setTextSize(16f);
+                mText.setColor(TEXT_MAIN);
+                c.drawText(shipActionName(pCmd, pSub), cl + 10f, matTop + 110f, mText);
+                mText.setFakeBoldText(false);
+                mText.setTextSize(13f);
+                mText.setColor(labelColor);
+                c.drawText(String.format(Locale.US, "SP %+d  •  DMG %,d", mPhasePSpDelta[col], mPhasePDmg[col]),
+                        cl + 10f, matTop + 132f, mText);
+
+                // Divider
+                mPaint.setStyle(Paint.Style.STROKE);
+                mPaint.setStrokeWidth(1f);
+                mPaint.setColor(borderColor);
+                c.drawLine(cl + 10f, matTop + 148f, cr - 10f, matTop + 148f, mPaint);
+
+                // Enemy Telegraph Box
+                mText.setTextSize(13f);
+                mText.setColor(0xFFFCA5A5);
+                c.drawText("ENEMY TELEGRAPH", cl + 10f, matTop + 170f, mText);
+                mText.setFakeBoldText(true);
+                mText.setTextSize(16f);
+                mText.setColor(mPhaseECmd[col] >= 0 ? TEXT_MAIN : TEXT_MUTED);
+                c.drawText(shipActionName(mPhaseECmd[col], mPhaseESubMode[col]), cl + 10f, matTop + 192f, mText);
+                mText.setFakeBoldText(false);
+                mText.setTextSize(13f);
+                mText.setColor(TEXT_MUTED);
+                c.drawText(String.format(Locale.US, "SP %+d  •  DMG %,d", mPhaseESpDelta[col], mPhaseEDmg[col]),
+                        cl + 10f, matTop + 214f, mText);
+
+                // 4-Row Status Dots aligned with bottom
+                float dotY = matBot - 24f;
+                float dotW = (turnW - 28f) / 4f;
+                for (int rIdx = 0; rIdx < 4; rIdx++) {
+                    mTmpRect.set(cl + 10f + rIdx * (dotW + 2f), dotY, cl + 10f + (rIdx + 1) * (dotW + 2f) - 2f, dotY + 12f);
+                    mPaint.setStyle(Paint.Style.FILL);
+                    mPaint.setColor(rIdx == col ? borderColor : 0x44FFFFFF);
+                    c.drawRoundRect(mTmpRect, 3f, 3f, mPaint);
+                }
+            }
+
+            // 3. 5-Slot Cannon & Special Arsenal Strip
+            drawCard(c, l, botT, r, b);
+            mText.setFakeBoldText(true);
+            mText.setTextSize(17f);
+            mText.setColor(BRASS);
+            c.drawText("5-SLOT CANNON & SPECIAL ARSENAL", l + 16f, botT + 26f, mText);
+
+            boolean harpoonReady = (mShipSpecialSwitch == 1);
+            boolean specialArmed = harpoonReady;
+            if (!specialArmed) {
+                for (int i = 0; i < 5; i++) {
+                    if (mShipWepSub[i] == 3 && mShipWepReady[i] >= 2) {
+                        specialArmed = true;
+                        break;
+                    }
+                }
+            }
+            if (mShipSpecialSwitch != 0 || specialArmed) {
+                String badgeTxt = (mShipSpecialSwitch == 3)
+                        ? "ENEMY SPECIAL INCOMING!"
+                        : "HARPOON READY!";
+                mTmpRect.set(r - 236f, botT + 7f, r - 16f, botT + 34f);
+                mPaint.setStyle(Paint.Style.FILL);
+                mPaint.setColor(mShipSpecialSwitch == 3 ? 0xFF991B1B : SP_GOLD);
+                c.drawRoundRect(mTmpRect, 9f, 9f, mPaint);
+                mPaint.setStyle(Paint.Style.STROKE);
+                mPaint.setStrokeWidth(2f);
+                mPaint.setColor(mShipSpecialSwitch == 3 ? 0xFFEF4444 : 0xFFFEF08A);
+                c.drawRoundRect(mTmpRect, 9f, 9f, mPaint);
+                mText.setTextAlign(Paint.Align.CENTER);
+                mText.setTextSize(15f);
+                mText.setColor(mShipSpecialSwitch == 3 ? TEXT_MAIN : 0xFF0A1222);
+                c.drawText(badgeTxt, mTmpRect.centerX(), botT + 26f, mText);
+                mText.setTextAlign(Paint.Align.LEFT);
+            } else {
+                mText.setTextAlign(Paint.Align.RIGHT);
+                mText.setTextSize(14f);
+                mText.setColor(TEXT_MUTED);
+                c.drawText("SPECIAL SWITCH B[266]: LOCKED", r - 18f, botT + 25f, mText);
+                mText.setTextAlign(Paint.Align.LEFT);
+            }
+            mText.setFakeBoldText(false);
+
+            float wepTop = botT + 40f;
+            float wepBot = b - 10f;
+            float wepW = (r - l - 32f - 4f * 8f) / 5f;
+            for (int i = 0; i < 5; i++) {
+                float wl = l + 16f + i * (wepW + 8f);
+                float wr = wl + wepW;
+                int wid = mShipWepId[i];
+                boolean equipped = wid > 0;
+                int sub = mShipWepSub[i];
+                int rdy = mShipWepReady[i];
+                boolean isSpecial = (sub == 3 || wid == 0x1AE || wid == 0x1AF);
+                boolean lit = equipped && (rdy >= 2 || (isSpecial && mShipSpecialSwitch == 1));
+
+                mTmpRect.set(wl, wepTop, wr, wepBot);
+                mPaint.setStyle(Paint.Style.FILL);
+                mPaint.setColor(lit ? 0xFF3B2B08 : (equipped ? CARD_ALT : 0xFF0D1627));
+                c.drawRoundRect(mTmpRect, 9f, 9f, mPaint);
+                mPaint.setStyle(Paint.Style.STROKE);
+                mPaint.setStrokeWidth(lit ? 2.5f : 1.2f);
+                mPaint.setColor(lit ? SP_GOLD : (equipped && rdy > 0 ? HP_GREEN : BRASS_DIM));
+                c.drawRoundRect(mTmpRect, 9f, 9f, mPaint);
+
+                mText.setFakeBoldText(true);
+                mText.setTextSize(12f);
+                mText.setColor(isSpecial ? SP_GOLD : TEXT_MUTED);
+                c.drawText(String.format(Locale.US, "S%d • %s", i + 1, shipSubTag(sub)), wl + 8f, wepTop + 18f, mText);
+
+                String stTxt = !equipped ? "EMPTY" : (rdy >= 2 ? "ARMED" : (rdy == 1 ? "READY" : "LOCKED"));
+                mText.setTextAlign(Paint.Align.RIGHT);
+                mText.setColor(!equipped ? TEXT_MUTED : (rdy >= 2 ? SP_GOLD : (rdy == 1 ? HP_GREEN : ENEMY_RED)));
+                c.drawText(stTxt, wr - 8f, wepTop + 18f, mText);
+                mText.setTextAlign(Paint.Align.LEFT);
+
+                String wname = (equipped && mShipWepNames[i] != null && !mShipWepNames[i].isEmpty())
+                        ? mShipWepNames[i]
+                        : (equipped ? String.format(Locale.US, "Cannon #%d", wid) : "---");
+                mText.setTextSize(14f);
+                mText.setColor(equipped ? TEXT_MAIN : TEXT_MUTED);
+                c.drawText(wname, wl + 8f, wepTop + 42f, mText);
+                mText.setFakeBoldText(false);
+
+                mText.setTextSize(13f);
+                mText.setColor(equipped ? TEXT_MUTED : 0xFF475569);
+                String hitTxt = (!equipped || mShipWepHit[i] < 0) ? "--" : (mShipWepHit[i] + "%");
+                c.drawText(equipped
+                        ? String.format(Locale.US, "ATK %d  •  HIT %s  •  SP %d", mShipWepAtk[i], hitTxt, mShipWepSp[i])
+                        : "NO CANNON",
+                        wl + 8f, wepBot - 12f, mText);
+            }
         }
 
         private void drawLogPanel(Canvas c, float l, float t, float r, float b) {

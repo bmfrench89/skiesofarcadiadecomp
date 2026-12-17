@@ -1,0 +1,13 @@
+{
+  "kind": "nameplate",
+  "width": 64,
+  "height": 64,
+  "format": "rgb5a3",
+  "text": "VOLT PRISM CORE",
+  "emblem": "crystal",
+  "accent_color": "#FFE040",
+  "secondary_color": "#FFF8C8",
+  "text_color": "#FFFFFF",
+  "text_bottom_color": "#FFF6C8",
+  "outline_color": "#181404"
+}

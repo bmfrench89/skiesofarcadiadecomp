@@ -1,0 +1,12 @@
+{
+  "kind": "stone_tiles",
+  "width": 128,
+  "height": 128,
+  "format": "rgb565",
+  "tile_count": 4,
+  "seed": 3601,
+  "base_color": "#45689E",
+  "alt_color": "#34507C",
+  "mortar_color": "#162440",
+  "accent_color": "#74D2FF"
+}

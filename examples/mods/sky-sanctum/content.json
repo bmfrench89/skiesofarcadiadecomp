@@ -57,7 +57,11 @@
     },
     {
       "op": "evp_patch",
-      "deltas": ["bosses/aether_warden.json"],
+      "deltas": [
+        "bosses/aether_warden.json",
+        "bosses/astral_sovereign.json"
+      ],
+      "x4": true,
       "dst": "battle/epevent.evp"
     }
   ]

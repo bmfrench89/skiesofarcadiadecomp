@@ -1,7 +1,8 @@
 """Unit tests for runtime/companion.c: SoaCompanionSnapshot layout, big-endian
 MEM1 decoding (field, kmap 16x16, per-room chests, crew, bounties, mod claims,
-battle actors, 6 element multipliers, spirit, ship battle), seqlock, and
-event_locked safe-point command queue (L12i-1 / L12i-2).
+battle actors, 6 element multipliers, spirit, ship battle 4x4 tactical grid,
+crew commands & 5-slot cannon loadout), seqlock, and event_locked safe-point
+command queue (L12i-1 / L12i-2 / L12i-3).
 """
 
 from __future__ import annotations
@@ -197,6 +198,101 @@ int main(int argc, char** argv) {
     w16(mem, 0x803063F0u + 6u, 24u);
     w16(mem, 0x803063F0u + 8u, 12u);
     w16(mem, 0x803063F0u + 12u, 6u);
+
+    /* Ship battle timeline, 4x4 grid, crew commands & 5-slot cannon loadout */
+    w32(mem, 0x803472B4u, 1u); /* ship_active_phase = 1 (T2) */
+    w32(mem, 0x803472D0u, 4u); /* ship_phase_count = 4 */
+    w8(mem, 0x80306738u + 0u, 2u); /* wheel_state */
+    w8(mem, 0x80306738u + 2u, 3u); /* wheel_slot */
+    w16(mem, 0x80306738u + 0x16u, 5u); /* ship_sp_rem */
+    w8(mem, SOA_STORY_VARS + 266u, 1u); /* B[266] = 1 (Player Special Ready/Firing) */
+    w8(mem, SOA_STORY_VARS + 268u, 3u); /* B[268] = weapon slot 3 (Harpoon Cannon) */
+    w8(mem, SOA_STORY_VARS + 269u, 1u); /* B[269] = 1 (Crit window active) */
+
+    /* Torpedo HUD widget (0x80346F20 -> +0x24 -> +0x5D = 2 turns) */
+    w32(mem, 0x80346F20u, 0x80610000u);
+    w32(mem, 0x80610000u + 0x24u, 0x80610100u);
+    w8(mem, 0x80610100u + 0x5Du, 2u);
+
+    /* 8-slot overlay widget (0x80346F38 -> +0x24 -> +0x0A+p) */
+    w32(mem, 0x80346F38u, 0x80620000u);
+    w32(mem, 0x80620000u + 0x24u, 0x80620100u);
+    for (i = 0; i < 8; i++) w8(mem, 0x80620100u + 0x0Au + (uint32_t)i, 0xFFu);
+    w8(mem, 0x80620100u + 0x0Au + 0u, 0u); /* T1 player C! badge (sprite 0x25) */
+
+    /* 4x4 tactical grid widget (0x80346F48 -> +0x24 -> +0x89+4*p+r) */
+    w32(mem, 0x80346F48u, 0x80630000u);
+    w32(mem, 0x80630000u + 0x24u, 0x80630100u);
+    for (i = 0; i < 16; i++) w8(mem, 0x80630100u + 0x89u + (uint32_t)i, 0xFFu);
+    w8(mem, 0x80630100u + 0x89u + 4u * 2u + 0u, 2u); /* T3 cell danger = 2 (torpedo) */
+
+    /* Per-phase S+62*p and result blocks S+292+144*p / S+1444+144*p */
+    {
+        static const uint16_t p_danger[4] = { 0u, 1u, 1u, 2u };
+        static const uint16_t p_first[4]  = { 1u, 1u, 0u, 0u };
+        for (i = 0; i < 4; i++) {
+            uint32_t prec = 0x80600000u + 62u * (uint32_t)i;
+            uint32_t pres = 0x80600000u + 0x124u + 0x90u * (uint32_t)i;
+            uint32_t eres = 0x80600000u + 0x5A4u + 0x90u * (uint32_t)i;
+            w16(mem, prec + 0x2Cu, p_first[i]);
+            w16(mem, prec + 0x2Eu, 0u);
+            w16(mem, prec + 0x30u, p_danger[i]);
+            w8(mem, prec + 0x3Au, (uint8_t)(i == 1 ? 4u : (i == 2 ? 3u : 4u)));
+            w8(mem, prec + 0x3Fu, (uint8_t)(i == 1 ? 3u : 0u));
+            w16(mem, prec + 0x40u, (uint16_t)(i == 1 ? 3u : 0u));
+            w8(mem, prec + 0x50u, (uint8_t)(i == 0 ? 1u : 0u));
+            w8(mem, prec + 0x52u, (uint8_t)(i == 2 ? 4u : 5u));
+            w8(mem, prec + 0x57u, (uint8_t)(i == 3 ? 3u : 0u));
+            w16(mem, prec + 0x58u, (uint16_t)(10u + i));
+            w8(mem, prec + 0x68u, (uint8_t)(i == 2 ? 2u : 0u));
+            w16(mem, pres + 2u, (uint16_t)(int16_t)(-4 * (i + 1)));
+            w32(mem, pres + 12u, (uint32_t)(1200 + 300 * i));
+            w16(mem, eres + 2u, 2u);
+            w32(mem, eres + 12u, (uint32_t)(450 * (i + 1)));
+        }
+    }
+
+    /* 4 Crew slots (0x803063F0 + 0x1C6) and queued commands (0x80308EA4) */
+    for (i = 0; i < 4; i++) {
+        uint32_t cb = 0x803063F0u + 0x1C6u + 0x1Cu * (uint32_t)i;
+        uint32_t qb = 0x80308EA4u + 5u * (uint32_t)i;
+        w8(mem, cb + 0x0Bu, (uint8_t)i);
+        w8(mem, cb + 0x0Cu, (uint8_t)(24 + i));
+        w8(mem, cb + 0x0Du, (uint8_t)(18 + i));
+        w8(mem, cb + 0x0Eu, (uint8_t)(12 + i));
+        w8(mem, qb + 0u, (uint8_t)(i == 1 ? 3u : (i == 2 ? 5u : 4u)));
+        w8(mem, qb + 2u, (uint8_t)(i == 3 ? 3u : 0u));
+        w8(mem, qb + 3u, (uint8_t)(i == 2 ? 7u : 1u));
+        w8(mem, qb + 4u, 1u);
+    }
+
+    /* 5 Equipped Ship Weapons (0x803063F0 + 0x298, 5 x 0x22) */
+    {
+        static const char* const wnames[5] = {
+            "Main Cannon", "Sec Cannon", "", "Harpoon Cannon", "MoonStone Can"
+        };
+        static const int16_t wids[5] = { 0x190, 0x19A, -1, 0x1AE, 0x1AF };
+        static const int8_t  wsub[5] = { 0, 1, -1, 3, 3 };
+        static const int16_t watk[5] = { 120, 95, 0, 350, 800 };
+        static const int16_t whit[5] = { 90, 95, -1, -1, -1 };
+        static const uint8_t wsp[5]  = { 4u, 2u, 0u, 15u, 20u };
+        for (i = 0; i < 5; i++) {
+            uint32_t wb = 0x803063F0u + 0x298u + 0x22u * (uint32_t)i;
+            int k;
+            for (k = 0; k < 17; k++) {
+                uint8_t ch = (k < (int)strlen(wnames[i])) ? (uint8_t)wnames[i][k] : 0u;
+                w8(mem, wb + (uint32_t)k, ch);
+                if (ch == 0u) break;
+            }
+            w16(mem, wb + 0x12u, (uint16_t)wids[i]);
+            w8(mem, wb + 0x14u, (uint8_t)wsub[i]);
+            w8(mem, wb + 0x15u, (uint8_t)(i == 3 ? 6 : 1));
+            w16(mem, wb + 0x16u, (uint16_t)watk[i]);
+            w16(mem, wb + 0x1Au, (uint16_t)whit[i]);
+            w8(mem, wb + 0x1Fu, wsp[i]);
+        }
+    }
+
     companion_update(mem);
     if (!companion_read_snapshot(&snap)) return 6;
     f = fopen(argv[2], "wb");
@@ -327,13 +423,13 @@ def test_companion_snapshot_layout_decoding_and_command_gate(tmp_path):
     assert run.returncode == 0, f"driver exited {run.returncode}: {run.stdout} {run.stderr}"
 
     data = battle_bin.read_bytes()
-    assert len(data) == 1192
+    assert len(data) == 1472
 
     magic, abi, seq, size, frame, mods = struct.unpack_from("<6I", data, 0)
     assert magic == 0x534F4143
-    assert abi == 2
+    assert abi == 3
     assert seq % 2 == 0 and seq >= 2
-    assert size == 1192
+    assert size == 1472
     assert frame == 777
     assert mods == 6
 
@@ -399,6 +495,56 @@ def test_companion_snapshot_layout_decoding_and_command_gate(tmp_path):
         12,
         24,
         6,
+        1,
+    )
+
+    # Ship tactical 4x4 grid, crew commands, 5-slot cannon loadout & B[266] switch
+    phases = []
+    for i in range(4):
+        phases.append(struct.unpack_from("<BBbbbbbbhhhhii", sdata, 1192 + i * 24))
+    assert (
+        phases[0][0] == 0 and (phases[0][1] & 1) == 1 and phases[0][2] == 1
+    )  # Safe + Player C! + 1st player
+    assert (
+        phases[1][0] == 1 and (phases[1][1] & 1) == 1 and phases[1][5] == 3
+    )  # Caution + Player Special
+    assert (
+        phases[2][0] == 2 and (phases[2][1] & 6) == 6 and phases[2][2] == 0
+    )  # Grid promoted Danger + E-C! + Torp
+    assert (
+        phases[3][0] == 2 and (phases[3][1] & 4) == 4 and phases[3][7] == 3
+    )  # Danger + Enemy Special/Torp
+    assert (phases[1][10], phases[1][12], phases[1][13]) == (-8, 1500, 900)
+
+    crew0 = struct.unpack_from("<bBBBbbbb", sdata, 1288)
+    crew3 = struct.unpack_from("<bBBBbbbb", sdata, 1288 + 3 * 8)
+    assert crew0 == (0, 24, 12, 18, 4, 0, 1, 1)
+    assert crew3 == (3, 27, 15, 21, 4, 3, 1, 1)
+
+    weapons = []
+    for i in range(5):
+        off = 1320 + i * 28
+        wid, watk, whit, wsub, welem, wsp, wrdy = struct.unpack_from("<hhhbbBB", sdata, off)
+        wname = sdata[off + 10 : off + 28].split(b"\x00", 1)[0].decode("ascii")
+        weapons.append((wid, watk, whit, wsub, wsp, wrdy, wname))
+    assert weapons[0] == (0x190, 120, 90, 0, 4, 1, "Main Cannon")
+    assert weapons[1] == (0x19A, 95, 95, 1, 2, 1, "Sec Cannon")
+    assert weapons[2][0] == -1 and weapons[2][5] == 0
+    assert weapons[3] == (0x1AE, 350, -1, 3, 15, 2, "Harpoon Cannon")
+    assert weapons[4] == (0x1AF, 800, -1, 3, 20, 0, "MoonStone Can")
+
+    sp_rem, spec_id, act_ph, ph_cnt, wh_st, wh_slot, spec_sw, torp_t, crit_sw = struct.unpack_from(
+        "<hhbBbbBbB", sdata, 1460
+    )
+    assert (sp_rem, spec_id, act_ph, ph_cnt, wh_st, wh_slot, spec_sw, torp_t, crit_sw) == (
+        5,
+        3,
+        1,
+        4,
+        2,
+        3,
+        1,
+        2,
         1,
     )
 

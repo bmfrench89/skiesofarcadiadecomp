@@ -22,6 +22,15 @@
       "hit_volume": "box"
     },
     {
+      "id": 3002,
+      "name": "goscript",
+      "position": [16.0, 2.0, -4.0],
+      "rotation": [0.0, 0.0, 0.0],
+      "scale": [10.0, 8.0, 10.0],
+      "params": [4294967295, 0, 0, 0, 0, 0, 0, 0],
+      "hit_volume": "box"
+    },
+    {
       "id": 6001,
       "name": "goscript",
       "position": [0.0, 2.0, 27.0],

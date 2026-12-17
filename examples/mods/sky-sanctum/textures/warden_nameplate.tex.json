@@ -1,0 +1,13 @@
+{
+  "kind": "nameplate",
+  "width": 64,
+  "height": 64,
+  "format": "rgb5a3",
+  "text": "AETHER WARDEN",
+  "emblem": "warden",
+  "accent_color": "#5AE4FF",
+  "secondary_color": "#FFE89A",
+  "text_color": "#FFFFFF",
+  "text_bottom_color": "#D8ECFF",
+  "outline_color": "#080C18"
+}

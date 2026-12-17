@@ -1,4 +1,4 @@
-# Aether Pinnacle (360c) — 100% from-scratch custom 3D chamber built via T8 mld_build.
+# Aether Pinnacle (360c) — UV-textured T8b chamber built via mld_build + X4 Trial (Event 251).
 init:
     EVAL (1)
     EVENT_LOCK
@@ -14,6 +14,13 @@ loop:
     IF_FLAG !1857 {
         FADEIN (30)
         FLAG_SET 1857
+        EVENT_UNLOCK
+    }
+    IF (sys[15] == 10000 && FLAG[1861] == 1) {
+        EVENT_LOCK
+        FLAG_CLR 1861
+        FLAG_SET 24580
+        MSG "Astral Trial Conduit: You shattered the Prism Cores and vanquished the Astral Sovereign!"
         EVENT_UNLOCK
     }
     RETURN
@@ -34,6 +41,32 @@ M03001:
         MSG "Aether Monolith: The Moon Stones resonate in calm harmony. HP and MP restored."
     }
     ACTRET (sys[10])
+    EVENT_UNLOCK
+    RETURN
+
+M03002:
+    EVAL (1)
+    EVENT_LOCK
+    ENTER (sys[10])
+    WAIT? (1)
+    DEFMO (sys[10]) (1) (DEF) (1)
+    IF_FLAG !24580 {
+        MSG "Astral Trial Conduit: Five stars align in resonance! Challenge the Astral Sovereign and its four Prism Cores?"
+    } else {
+        MSG "The Astral Trial Conduit blazes with conquered starlight. Challenge the Sovereign's 5-fold formation again?"
+    }
+    CHOICE (2) "[Begin Astral Trial]\n[Step back]"
+    SWITCH (sys[9]) 0->.trial default->.cancel
+.trial:
+    FLAG_SET 1861
+    FADEOUT (30)
+    WAIT? (30)
+    ACTRET (sys[10])
+    BATTLE 1, 251, 2, 3
+    GOTO -> .end
+.cancel:
+    ACTRET (sys[10])
+.end:
     EVENT_UNLOCK
     RETURN
 

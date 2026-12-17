@@ -34,10 +34,18 @@
 #define CHAMS_ADDR        0x8030BB24u
 #define RATING_ADDR       0x8030BB3Cu
 
-#define SHIP_PARTY_BASE   0x803063F0u
-#define SHIP_STATUS_BASE  0x80308EF8u
-#define SHIP_PLAYER_ID    0x803472B0u
-#define SHIP_ENEMY_ID     0x803472ACu
+#define SHIP_PARTY_BASE       0x803063F0u
+#define SHIP_WHEEL_STATE_ADDR 0x80306738u
+#define SHIP_ORDER_REC_ADDR   0x80306E38u
+#define SHIP_QUEUE_ADDR       0x80308EA4u
+#define SHIP_STATUS_BASE      0x80308EF8u
+#define SHIP_TORP_WIDGET_ADDR 0x80346F20u
+#define SHIP_OVL_WIDGET_ADDR  0x80346F38u
+#define SHIP_GRID_WIDGET_ADDR 0x80346F48u
+#define SHIP_ENEMY_ID         0x803472ACu
+#define SHIP_PLAYER_ID        0x803472B0u
+#define SHIP_ACTIVE_PHASE_ADDR 0x803472B4u
+#define SHIP_PHASE_COUNT_ADDR 0x803472D0u
 
 unsigned gx_frame_count(void);
 int tick_on_safe_point(void (*fn)(CpuState*));
@@ -155,6 +163,28 @@ void companion_update(const uint8_t* mem1)
     for (i = 0; i < 4u; i++) tmp.active_party[i] = 0xFFu;
     for (i = 0; i < 6u; i++) tmp.party[i].stone = 0xFFu;
     for (i = 0; i < 12u; i++) tmp.turn_order[i] = -1;
+    for (i = 0; i < 4u; i++) {
+        tmp.ship_phases[i].first_strike = -1;
+        tmp.ship_phases[i].player_cmd_type = -1;
+        tmp.ship_phases[i].player_sub_mode = -1;
+        tmp.ship_phases[i].enemy_cmd_type = -1;
+        tmp.ship_phases[i].enemy_sub_mode = -1;
+        tmp.ship_crew[i].char_id = -1;
+        tmp.ship_crew[i].cmd_type = -1;
+        tmp.ship_crew[i].cmd_slot = -1;
+        tmp.ship_crew[i].cmd_param = -1;
+        tmp.ship_crew[i].cmd_charge = -1;
+    }
+    for (i = 0; i < 5u; i++) {
+        tmp.ship_weapons[i].item_id = -1;
+        tmp.ship_weapons[i].hit = -1;
+        tmp.ship_weapons[i].sub_type = -1;
+        tmp.ship_weapons[i].element = -1;
+    }
+    tmp.ship_active_phase = -1;
+    tmp.ship_wheel_state = -1;
+    tmp.ship_wheel_slot = -1;
+    tmp.ship_torpedo_turns = -1;
 
     qn = mod_query_claims(qclaims, (int)SOA_COMPANION_CLAIMS_MAX);
     if (qn < 0) qn = 0;
@@ -348,6 +378,178 @@ void companion_update(const uint8_t* mem1)
                         tmp.enemy_ship_hp = (int32_t)gr32(mem1, rec + 8u);
                         tmp.enemy_ship_max_hp = (int32_t)gr32(mem1, rec + 12u);
                     }
+                }
+            }
+
+            {
+                uint32_t act_phase = gr32(mem1, SHIP_ACTIVE_PHASE_ADDR);
+                uint32_t phase_cnt = gr32(mem1, SHIP_PHASE_COUNT_ADDR);
+                uint32_t torp_w = gr32(mem1, SHIP_TORP_WIDGET_ADDR);
+                uint32_t ovl_w = gr32(mem1, SHIP_OVL_WIDGET_ADDR);
+                uint32_t grid_w = gr32(mem1, SHIP_GRID_WIDGET_ADDR);
+                uint32_t ovl_d = 0u;
+                uint32_t grid_d = 0u;
+                uint8_t pship_status = gr8(mem1, SHIP_PARTY_BASE + 0x238u + 0xFCu);
+
+                if (phase_cnt > 4u) phase_cnt = 4u;
+                tmp.ship_phase_count = (uint8_t)phase_cnt;
+                tmp.ship_active_phase = (act_phase < 4u) ? (int8_t)act_phase : -1;
+                tmp.ship_wheel_state = (int8_t)gr8(mem1, SHIP_WHEEL_STATE_ADDR + 0u);
+                tmp.ship_wheel_slot = (int8_t)gr8(mem1, SHIP_WHEEL_STATE_ADDR + 2u);
+                tmp.ship_sp_rem = (int16_t)gr16(mem1, SHIP_WHEEL_STATE_ADDR + 0x16u);
+                tmp.ship_special_switch = gr8(mem1, SOA_STORY_VARS + 266u);
+                tmp.ship_special_id = (int16_t)gr8(mem1, SOA_STORY_VARS + 268u);
+                tmp.ship_crit_switch = gr8(mem1, SOA_STORY_VARS + 269u);
+
+                if (guest_ok(torp_w, 0x28u)) {
+                    uint32_t td = gr32(mem1, torp_w + 0x24u);
+                    if (guest_ok(td, 0x60u)) {
+                        int8_t rem = (int8_t)gr8(mem1, td + 0x5Du);
+                        if (rem >= 0 && rem <= 6) tmp.ship_torpedo_turns = rem;
+                    }
+                }
+                if (guest_ok(ovl_w, 0x28u)) {
+                    uint32_t od = gr32(mem1, ovl_w + 0x24u);
+                    if (guest_ok(od, 0x54u)) ovl_d = od;
+                }
+                if (guest_ok(grid_w, 0x28u)) {
+                    uint32_t gd = gr32(mem1, grid_w + 0x24u);
+                    if (guest_ok(gd, 0xB0u)) {
+                        grid_d = gd;
+                        if (tmp.ship_active_phase < 0) {
+                            int8_t cur = (int8_t)gr8(mem1, grid_d + 0xADu);
+                            if (cur >= 0 && cur < 4) tmp.ship_active_phase = cur;
+                        }
+                    }
+                }
+
+                for (i = 0; i < 4u; i++) {
+                    uint32_t cbase = SHIP_PARTY_BASE + 0x1C6u + 0x1Cu * i;
+                    uint32_t qbase = SHIP_QUEUE_ADDR + 5u * i;
+                    tmp.ship_crew[i].char_id = (int8_t)gr8(mem1, cbase + 0x0Bu);
+                    tmp.ship_crew[i].level = gr8(mem1, cbase + 0x0Cu);
+                    tmp.ship_crew[i].mp_max = gr8(mem1, cbase + 0x0Du);
+                    tmp.ship_crew[i].mp = gr8(mem1, cbase + 0x0Eu);
+                    tmp.ship_crew[i].cmd_type = (int8_t)gr8(mem1, qbase + 0u);
+                    tmp.ship_crew[i].cmd_slot = (int8_t)gr8(mem1, qbase + 2u);
+                    tmp.ship_crew[i].cmd_param = (int8_t)gr8(mem1, qbase + 3u);
+                    tmp.ship_crew[i].cmd_charge = (int8_t)gr8(mem1, qbase + 4u);
+                }
+
+                for (i = 0; i < 5u; i++) {
+                    uint32_t wbase = SHIP_PARTY_BASE + 0x298u + 0x22u * i;
+                    int16_t wid = (int16_t)gr16(mem1, wbase + 0x12u);
+                    if (wid > 0) {
+                        uint8_t cost = gr8(mem1, wbase + 0x1Fu);
+                        uint8_t bonus = (pship_status == 3u) ? gr8(mem1, wbase + 0x20u) : 0u;
+                        uint16_t total_cost = (uint16_t)cost + (uint16_t)bonus;
+                        int8_t sub = (int8_t)gr8(mem1, wbase + 0x14u);
+                        int has_sp = (tmp.ship_sp >= (int16_t)total_cost) ? 1 : 0;
+                        uint32_t k;
+                        tmp.ship_weapons[i].item_id = wid;
+                        tmp.ship_weapons[i].sub_type = sub;
+                        tmp.ship_weapons[i].element = (int8_t)gr8(mem1, wbase + 0x15u);
+                        tmp.ship_weapons[i].atk = (int16_t)gr16(mem1, wbase + 0x16u);
+                        tmp.ship_weapons[i].hit = (int16_t)gr16(mem1, wbase + 0x1Au);
+                        tmp.ship_weapons[i].sp_cost = (uint8_t)(total_cost > 255u ? 255u : total_cost);
+                        for (k = 0; k < 17u; k++) {
+                            uint8_t ch = gr8(mem1, wbase + k);
+                            tmp.ship_weapons[i].name[k] = (char)ch;
+                            if (ch == 0u) break;
+                        }
+                        tmp.ship_weapons[i].name[17] = '\0';
+                        if (sub == 3) {
+                            if (tmp.ship_special_switch == 1u &&
+                                ((int32_t)i == (int32_t)tmp.ship_special_id || has_sp)) {
+                                tmp.ship_weapons[i].ready = 2u;
+                            } else if (has_sp && tmp.ship_crit_switch != 0u) {
+                                tmp.ship_weapons[i].ready = 2u;
+                            } else {
+                                tmp.ship_weapons[i].ready = (uint8_t)has_sp;
+                            }
+                        } else {
+                            tmp.ship_weapons[i].ready = (uint8_t)has_sp;
+                        }
+                    }
+                }
+
+                for (i = 0; i < 4u; i++) {
+                    uint8_t danger = 0u;
+                    uint8_t cf = 0u;
+                    uint32_t r;
+
+                    if (guest_ok(sb, 0xAB4u)) {
+                        uint32_t prec = sb + 62u * i;
+                        uint32_t pres = sb + 0x124u + 0x90u * i;
+                        uint32_t eres = sb + 0x5A4u + 0x90u * i;
+                        int16_t raw_danger = (int16_t)gr16(mem1, prec + 0x30u);
+                        int16_t fs = (int16_t)gr16(mem1, prec + 0x2Cu);
+                        int16_t outc = (int16_t)gr16(mem1, prec + 0x2Eu);
+                        uint8_t p_mask = gr8(mem1, prec + 0x50u);
+                        uint8_t e_mask = gr8(mem1, prec + 0x68u);
+
+                        if (raw_danger == 1) danger = 1u;
+                        else if (raw_danger >= 2) danger = 2u;
+
+                        tmp.ship_phases[i].first_strike = (fs >= 0 && fs <= 1) ? (int8_t)fs : -1;
+                        tmp.ship_phases[i].outcome = (int8_t)outc;
+                        tmp.ship_phases[i].player_cmd_type = (int8_t)gr8(mem1, prec + 0x3Au);
+                        tmp.ship_phases[i].player_sub_mode = (int8_t)gr8(mem1, prec + 0x3Fu);
+                        tmp.ship_phases[i].player_sub_id = (int16_t)gr16(mem1, prec + 0x40u);
+                        tmp.ship_phases[i].enemy_cmd_type = (int8_t)gr8(mem1, prec + 0x52u);
+                        tmp.ship_phases[i].enemy_sub_mode = (int8_t)gr8(mem1, prec + 0x57u);
+                        tmp.ship_phases[i].enemy_sub_id = (int16_t)gr16(mem1, prec + 0x58u);
+                        tmp.ship_phases[i].player_sp_delta = (int16_t)gr16(mem1, pres + 2u);
+                        tmp.ship_phases[i].enemy_sp_delta = (int16_t)gr16(mem1, eres + 2u);
+                        tmp.ship_phases[i].player_dmg = (int32_t)gr32(mem1, pres + 12u);
+                        tmp.ship_phases[i].enemy_dmg = (int32_t)gr32(mem1, eres + 12u);
+
+                        if (p_mask != 0u) cf |= 0x01u;
+                        if (e_mask != 0u) cf |= 0x02u;
+                        if (tmp.ship_phases[i].player_sub_mode == 3) cf |= 0x01u;
+                        if (tmp.ship_phases[i].enemy_sub_mode == 3) cf |= 0x04u;
+                    }
+
+                    if (grid_d != 0u) {
+                        for (r = 0; r < 4u; r++) {
+                            int8_t cell = (int8_t)gr8(mem1, grid_d + 0x89u + 4u * i + r);
+                            if (cell == 2) {
+                                danger = 2u;
+                                cf |= 0x04u;
+                            } else if (cell == 0 && danger == 0u) {
+                                danger = 1u;
+                            }
+                        }
+                    }
+
+                    if (ovl_d != 0u) {
+                        if ((int8_t)gr8(mem1, ovl_d + 0x0Au + i) == 0) cf |= 0x01u;
+                        if ((int8_t)gr8(mem1, ovl_d + 0x0Eu + i) == 0) cf |= 0x02u;
+                    }
+
+                    if ((int32_t)i == (int32_t)tmp.ship_active_phase) {
+                        uint32_t k;
+                        if (tmp.ship_crit_switch != 0u) cf |= 0x01u;
+                        for (k = 0; k < 4u; k++) {
+                            if ((int8_t)gr8(mem1, SHIP_ORDER_REC_ADDR + 0x10u + 16u * k + 7u) != 0)
+                                cf |= 0x01u;
+                            if ((int8_t)gr8(mem1, SHIP_ORDER_REC_ADDR + 0x90u + 0x10u + 16u * k + 7u) != 0)
+                                cf |= 0x02u;
+                        }
+                    }
+
+                    if (tmp.ship_crew[i].cmd_type == 4 && tmp.ship_crew[i].cmd_slot >= 0 &&
+                        tmp.ship_crew[i].cmd_slot < 5 &&
+                        tmp.ship_weapons[tmp.ship_crew[i].cmd_slot].sub_type == 3) {
+                        cf |= 0x01u;
+                    }
+                    if (tmp.ship_torpedo_turns > 0 && tmp.ship_active_phase >= 0 &&
+                        (int32_t)i == (int32_t)tmp.ship_active_phase + (int32_t)tmp.ship_torpedo_turns) {
+                        cf |= 0x04u;
+                    }
+
+                    tmp.ship_phases[i].danger = danger;
+                    tmp.ship_phases[i].crit_flags = cf;
                 }
             }
         }

@@ -1,0 +1,12 @@
+{
+  "kind": "crystal_facets",
+  "width": 64,
+  "height": 64,
+  "format": "rgb5a3",
+  "facet_count": 6,
+  "seed": 3604,
+  "deep_color": "#246EC8",
+  "mid_color": "#6CEBFF",
+  "highlight_color": "#FFF9D0",
+  "alpha": 255
+}
